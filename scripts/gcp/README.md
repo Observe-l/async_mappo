@@ -29,7 +29,7 @@ python3 scripts/iot/edge_client.py --device-id edge-03 --host 34.142.210.116 --p
 Then start server (on broker machine or any machine):
 
 ```bash
-python3 scripts/gcp/run_gcp_server_mqtt.py --host 34.142.210.116 --port 1883 --topic-prefix gcp --num-agents 4 --num-episodes 5000 --episode-length 1000 --mqtt-auth --mqtt-username admin --mqtt-password mailstrup123456
+python3 scripts/gcp/run_gcp_server_mqtt.py --host 34.142.210.116 --port 1883 --topic-prefix gcp --num-agents 4 --num-episodes 5000 --episode-length 10000 --mqtt-auth --mqtt-username admin --mqtt-password mailstrup123456
 ```
 
 ## MQTT username/password (for deployment)

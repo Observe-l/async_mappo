@@ -26,3 +26,7 @@ debug.ipynb
 
 onpolicy/scripts/gifs/
 models/
+.codex
+docs/
+deliverables/
+*.zip
