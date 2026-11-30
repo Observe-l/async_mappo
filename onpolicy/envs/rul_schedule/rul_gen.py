@@ -19,6 +19,7 @@ from sklearn import preprocessing
 from sklearn.preprocessing import MinMaxScaler
 import random
 import pickle
+from functools import lru_cache
 
 gpus = tf.config.experimental.list_physical_devices('GPU')
 if gpus:
@@ -33,10 +34,12 @@ if gpus:
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _DEFAULT_DATA_DICT = _REPO_ROOT / 'models' / 'model' / 'CMAPSS_data_dictionary.pkl'
-with open(str(_DEFAULT_DATA_DICT), 'rb') as f:
-    data_dictionary = pickle.load(f)
 
-cov_adj_mat = data_dictionary['FD001']['Cov_mat']
+
+@lru_cache(maxsize=1)
+def _fd001_covariance():
+    with _DEFAULT_DATA_DICT.open('rb') as f:
+        return pickle.load(f)['FD001']['Cov_mat']
 
 def masked_mape_np(preds, labels, null_val=np.nan):
   with np.errstate(divide='ignore', invalid='ignore'):
@@ -80,6 +83,13 @@ class SpatialConvLayer(tf.keras.layers.Layer):
 
     def call(self, inputs):
         _, T, n, _ = inputs.get_shape().as_list()
+        if self.c_in == self.c_out == 1:
+            # Combine the Chebyshev matrices before applying them to the batch.
+            kernels = tf.reshape(self.kernel, [n, self.Ks, n])
+            kernel = tf.reduce_sum(kernels * tf.reshape(self.ws, [1, self.Ks, 1]), axis=1)
+            x_gconv = tf.matmul(tf.squeeze(inputs, axis=-1), kernel) + self.bs
+            return tf.nn.relu(tf.expand_dims(x_gconv, axis=-1) + inputs)
+
         if self.c_in > self.c_out:
             # bottleneck down-sampling
             x_input = tf.nn.conv2d(inputs, self.w_input, strides=[1, 1, 1, 1], padding='SAME')
@@ -119,7 +129,12 @@ def scaled_laplacian(W):
             if (d[i] > 0) and (d[j] > 0):
                 L[i, j] = L[i, j] / np.sqrt(d[i] * d[j])
     # lambda_max \approx 2.0, the largest eigenvalues of L.
-    lambda_max = eigs(L, k=1, which='LR')[0][0].real
+    if np.allclose(L, L.T):
+        lambda_max = np.linalg.eigvalsh(L)[-1]
+    else:
+        lambda_max = eigs(L, k=1, which='LR')[0][0].real
+    if lambda_max <= 0:
+        raise ValueError("Graph Laplacian must have a positive maximum eigenvalue")
     return np.mat(2 * L / lambda_max - np.identity(n))
 
 
@@ -177,7 +192,7 @@ def weight_matrix(file_path, sigma2=0.1, epsilon=0.5, scaling=True):
     #    print(f'ERROR: input file was not found in {file_path}.')
 
     #W = 100 * np.random.rand(25, 25)
-    W = cov_adj_mat
+    W = _fd001_covariance()
 
     # check whether W is a 0/1 matrix.
     if set(np.unique(W)) == {0, 1}:
@@ -213,12 +228,22 @@ class PositionEmbeddingLayer(layers.Layer):
 #GCPATr Model
 @tf.keras.utils.register_keras_serializable()
 class GCPATr(keras.Model):
-    def __init__(self, num_features, seq_len, num_attn_heads, hidden_layer_dim, num_transformer_blocks, **kwargs):
+    def __init__(self, num_features, seq_len, num_attn_heads, hidden_layer_dim, num_transformer_blocks,
+                 adjacency=None, graph_terms=3, **kwargs):
         super().__init__(**kwargs)
 
-        # Calculate graph kernel
-        W = weight_matrix('hello')
-        Ks = 3  # Ks: int, kernel size of spatial convolution.
+        if not isinstance(graph_terms, int) or graph_terms < 1:
+            raise ValueError("graph_terms must be a positive integer")
+        self.graph_terms = graph_terms
+        self.adjacency = None
+        if adjacency is None:
+            W = weight_matrix('hello')
+        else:
+            W = np.asarray(adjacency, dtype=np.float64)
+            if W.shape != (num_features, num_features) or not np.isfinite(W).all():
+                raise ValueError("adjacency must be a finite square matrix matching num_features")
+            self.adjacency = W.tolist()
+        Ks = self.graph_terms
         L = scaled_laplacian(W)
         Lk = cheb_poly_approx(L, Ks, num_features)
         graph_kernel = tf.cast(tf.constant(Lk), tf.float32)
@@ -281,8 +306,11 @@ class GCPATr(keras.Model):
             "num_attn_heads": self.num_heads,
             "seq_len": self.seq_len,
             "hidden_layer_dim": self.hidden_layer_dim,
-            "num_transformer_blocks": self.num_transformer_blocks
+            "num_transformer_blocks": self.num_transformer_blocks,
+            "graph_terms": self.graph_terms,
         })
+        if self.adjacency is not None:
+            config["adjacency"] = self.adjacency
         return config
 
     @classmethod
@@ -314,21 +342,17 @@ class GCPATr(keras.Model):
                 xv = blk['WvL'][i](x_tran)
                 xv = tf.squeeze(xv, [3])
 
-                # Transposing each key in a batch (xk_t : batch_size x dk x time_steps)
-                xk_t = tf.transpose(xk, perm=[0, 2, 1])
-
                 # Computing scaled dot product self attention of each time step in each training sample (s_a : batch_size x time_steps x time_steps)
-                s_a = tf.math.multiply(tf.keras.layers.Dot(axes=(1, 2))([xk_t, xq]), (1/self.num_features))
+                s_a = tf.matmul(xk, xq, transpose_b=True) / self.num_features
 
                 # Applying Softmax Layer to the self attention weights for proper scaling (sft_s_a : batch_size x time_steps x time_steps)
-                sft_s_a = tf.keras.layers.Softmax(axis=2)(s_a)
+                sft_s_a = tf.nn.softmax(s_a, axis=2)
 
                 # Temporal Information
                 tmul_a = blk['tq'][i](tf.transpose(sft_s_a, perm=[0, 2, 1]))
 
                 # Computing attention augmented values for each time step and each training sample (a_x : batch_size x time_steps x dim)
-                auv = tf.keras.layers.Dot(axes=(1, 2))([xv, sft_s_a])
-                auv = tf.transpose(auv, perm=[0, 2, 1])
+                auv = tf.matmul(sft_s_a, xv, transpose_a=True)
 
                 # Temporal Information Fusion
                 r = tf.concat([tf.expand_dims(auv, 3), tf.expand_dims(xv, 3)], 3)
