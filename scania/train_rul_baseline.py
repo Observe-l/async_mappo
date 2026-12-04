@@ -1,6 +1,7 @@
 """Evaluate forecasting backbones adapted to scalar Scania RUL regression."""
 
 import argparse
+from hashlib import sha256
 import importlib
 import json
 import math
@@ -22,26 +23,65 @@ UPSTREAM = ("FEDformer", "Autoformer", "Informer", "Pyraformer")
 MULTIMODAL = ("TimeVLM", "TimeMRA")
 
 
+LOGTRANS_MODULE = "flood_forecast.transformer_xl.transformer_bottleneck"
+
+
+LOGTRANS_SOURCE_HASHES = {
+    LOGTRANS_MODULE: "e4791eb1f4464d46784d36a2599b34f3190c9432227303a27fc1c104bc48fe3e",
+    "flood_forecast.transformer_xl.lower_upper_config":
+        "623020d788a9c3437f23f9b09593efe77cc8f3d4950e0d774d6e93d1a2c432f0",
+    "flood_forecast.custom.custom_activation":
+        "d407f26e85f80acbf2725b1f16cb58d6c3367aa7c72544e77558ce49085656e0",
+}
+
+
+def logtrans_module_path(source, name):
+    return source.joinpath(*name.split(".")).with_suffix(".py")
+
+
+def validate_logtrans_source(source):
+    for name, expected_hash in LOGTRANS_SOURCE_HASHES.items():
+        path = logtrans_module_path(source, name)
+        if not path.is_file() or sha256(path.read_bytes()).hexdigest() != expected_hash:
+            raise ValueError(f"Missing or incompatible LogTrans dependency: {path}")
+
+
+class LogTransRegressor(nn.Module):
+    def __init__(self, source, features, args):
+        super().__init__()
+        source = source.resolve()
+        sys.path.insert(0, str(source))
+        try:
+            module = importlib.import_module(LOGTRANS_MODULE)
+        finally:
+            sys.path.pop(0)
+        for name in LOGTRANS_SOURCE_HASHES:
+            expected = logtrans_module_path(source, name)
+            loaded = Path(sys.modules[name].__file__).resolve()
+            if loaded != expected:
+                raise ImportError(f"Expected LogTrans source at {expected}, got {loaded}")
+        self.backbone = module.TransformerModel(
+            n_time_series=features, n_head=args.heads, sub_len=args.logtrans_sub_len,
+            num_layer=args.blocks, n_embd=args.width, forecast_history=args.window,
+            dropout=0.1, scale_att=True, q_len=3, additional_params={"sparse": True},
+        )
+        self.output = nn.Linear(features + args.width, 1)
+
+    def forward(self, x):
+        return self.output(self.backbone(None, x)[:, -1])
+
+
 class TemporalBlock(nn.Module):
-    def __init__(self, method, length, width, heads):
+    def __init__(self, length, width, heads):
         super().__init__()
         self.heads = heads
         self.head_width = width // heads
-        self.method = method
-        if method == "PATr":
-            self.qk = nn.Linear(width, 2 * width)
-            self.gates = nn.ModuleList([
-                nn.Sequential(nn.Linear(length, 64), nn.ReLU(), nn.Linear(64, 64),
-                              nn.ReLU(), nn.Linear(64, 2))
-                for _ in range(heads)
-            ])
-        else:
-            self.qk = nn.Conv1d(width, 2 * width, kernel_size=3)
-            positions = torch.arange(length)
-            lag = positions[:, None] - positions[None, :]
-            power_of_two = (lag > 0) & ((lag & (lag - 1)) == 0)
-            visible = (lag >= 0) & ((lag <= math.ceil(math.log2(length))) | power_of_two)
-            self.register_buffer("visible", visible)
+        self.qk = nn.Linear(width, 2 * width)
+        self.gates = nn.ModuleList([
+            nn.Sequential(nn.Linear(length, 64), nn.ReLU(), nn.Linear(64, 64),
+                          nn.ReLU(), nn.Linear(64, 2))
+            for _ in range(heads)
+        ])
         self.value = nn.Linear(width, width)
         self.projection = nn.Linear(width, width)
         self.norm_attention = nn.LayerNorm(width)
@@ -52,39 +92,30 @@ class TemporalBlock(nn.Module):
 
     def forward(self, x):
         batch, length, width = x.shape
-        if self.method == "PATr":
-            qk = self.qk(x)
-        else:
-            qk = self.qk(F.pad(x.transpose(1, 2), (2, 0))).transpose(1, 2)
         q, k = [item.reshape(batch, length, self.heads, self.head_width).transpose(1, 2)
-                for item in qk.chunk(2, dim=-1)]
+                for item in self.qk(x).chunk(2, dim=-1)]
         v = self.value(x).reshape(batch, length, self.heads, self.head_width).transpose(1, 2)
-        if self.method == "PATr":
-            weights = (q @ k.transpose(-1, -2) / math.sqrt(self.head_width)).softmax(dim=-1)
-            attended = weights @ v
-            gates = torch.stack([gate(weights[:, i].transpose(-1, -2))
-                                 for i, gate in enumerate(self.gates)], dim=1).softmax(dim=-1)
-            attended = gates[..., :1] * attended + gates[..., 1:] * v.mean(dim=2, keepdim=True)
-        else:
-            attended = F.scaled_dot_product_attention(q, k, v, attn_mask=self.visible)
+        weights = (q @ k.transpose(-1, -2) / math.sqrt(self.head_width)).softmax(dim=-1)
+        attended = weights @ v
+        gates = torch.stack([gate(weights[:, i].transpose(-1, -2))
+                             for i, gate in enumerate(self.gates)], dim=1).softmax(dim=-1)
+        attended = gates[..., :1] * attended + gates[..., 1:] * v.mean(dim=2, keepdim=True)
         x = self.norm_attention(x + self.dropout(self.projection(attended.transpose(1, 2).reshape(batch, length, width))))
         return self.norm_ffn(x + self.dropout(self.ffn(x)))
 
 
 class TemporalRegressor(nn.Module):
-    def __init__(self, method, features, length, width, heads, blocks):
+    def __init__(self, features, length, width, heads, blocks):
         super().__init__()
-        self.method = method
         self.input_projection = nn.Linear(features, width)
         self.position = nn.Parameter(torch.empty(1, length, width))
         nn.init.normal_(self.position, std=0.02)
-        self.blocks = nn.Sequential(*(TemporalBlock(method, length, width, heads) for _ in range(blocks)))
+        self.blocks = nn.Sequential(*(TemporalBlock(length, width, heads) for _ in range(blocks)))
         self.output = nn.Linear(width, 1)
 
     def forward(self, x):
         h = self.blocks(self.input_projection(x) + self.position)
-        pooled = h.mean(dim=1) if self.method == "PATr" else h[:, -1]
-        return self.output(pooled)
+        return self.output(h.mean(dim=1))
 
 
 class TSLRegressor(nn.Module):
@@ -133,22 +164,22 @@ class TimeVLMRegressor(nn.Module):
         self.backbone.learnable_image_module.requires_grad_(False)
 
     @torch.no_grad()
-    def cache_inputs(self, data, offsets, batch_size):
+    def cache_inputs(self, data, offsets, ids, batch_size):
         # The upstream image path converts to uint8 before frozen CLIP; cache both embeddings.
         self.eval()
         manager = self.backbone.vlm_manager
         clip = manager.model
         image_processor = manager.processor.image_processor
         device = offsets.device
-        ids = torch.arange(len(data[0]), device=device)
+        first = torch.zeros(1, dtype=torch.long, device=device)
         prompt = self.backbone.text_augmented_learner(
-            batch(data, ids[:1], offsets)[0].cpu(), self.backbone.config.content, 4, len(offsets)
+            batch(data, first, offsets)[0].cpu(), self.backbone.config.content, 4, len(offsets)
         )
         text_tokens = manager.processor(text=prompt, return_tensors="pt").to(device)
         with torch.autocast("cuda", dtype=torch.bfloat16):
             text = F.normalize(clip.get_text_features(**text_tokens).float(), dim=-1)
-        collected = []
-        for indices in ids.split(batch_size):
+        cached_vision = text.new_empty((len(data[0]), text.shape[-1]))
+        for step, indices in enumerate(ids.split(batch_size), 1):
             x = batch(data, indices, offsets)[0]
             x, _, _ = self.backbone._normalize_input(x)
             images = self.backbone.vision_augmented_learner(x, 56, len(offsets), 5)
@@ -156,8 +187,10 @@ class TimeVLMRegressor(nn.Module):
                                      return_tensors="pt").pixel_values.to(device)
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 vision = F.normalize(clip.get_image_features(pixel_values=pixels).float(), dim=-1)
-            collected.append(vision)
-        return torch.cat(collected), text
+            cached_vision[indices] = vision
+            if step % 100 == 0:
+                print(f"Cached CLIP images: {min(step * batch_size, len(ids))}/{len(ids)}", flush=True)
+        return cached_vision, text
 
     def forward(self, x, cached, ids):
         x, means, stdev = self.backbone._normalize_input(x)
@@ -231,28 +264,30 @@ def fit_model(args, train_rows, columns, eval_rows, epochs, select_epoch):
         model = TimeMRARegressor(args.model_source, len(columns), args)
     elif args.model in UPSTREAM:
         model = TSLRegressor(args.model, args.tslib, len(columns), args.window, args)
+    elif args.model == "LogTrans":
+        model = LogTransRegressor(args.model_source, len(columns), args)
     else:
-        model = TemporalRegressor(args.model, len(columns), args.window, args.width, args.heads, args.blocks)
+        model = TemporalRegressor(len(columns), args.window, args.width, args.heads, args.blocks)
     model.to(device)
     offsets = torch.arange(1 - args.window, 1, device=device)
-    train_cache = eval_cache = None
-    if args.model == "TimeVLM":
-        print("Caching frozen CLIP embeddings for the training and evaluation windows", flush=True)
-        train_cache = model.cache_inputs(train, offsets, args.cache_batch_size)
-        eval_cache = model.cache_inputs(evaluation, offsets, args.cache_batch_size)
-        print("CLIP embeddings cached", flush=True)
-    elif args.model == "TimeMRA":
-        model.initialize(train, offsets)
-        print(f"Initialized TimeMRA training periods: {model.backbone.periods}", flush=True)
-    optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), lr=args.learning_rate)
     train_ids = torch.as_tensor(
         np.flatnonzero(eligible_readouts(train_rows, args.min_history_frames)), device=device,
     )
     eval_mask = eligible_readouts(eval_rows, args.min_history_frames)
     eval_ids = torch.as_tensor(np.flatnonzero(eval_mask), device=device)
     train_size = len(train_ids)
-    if not len(eval_ids):
-        raise ValueError("No evaluation readouts satisfy the minimum history")
+    if not train_size or not len(eval_ids):
+        raise ValueError("Training and evaluation require readouts satisfying the minimum history")
+    train_cache = eval_cache = None
+    if args.model == "TimeVLM":
+        print("Caching frozen CLIP embeddings for the training and evaluation windows", flush=True)
+        train_cache = model.cache_inputs(train, offsets, train_ids, args.cache_batch_size)
+        eval_cache = model.cache_inputs(evaluation, offsets, eval_ids, args.cache_batch_size)
+        print("CLIP embeddings cached", flush=True)
+    elif args.model == "TimeMRA":
+        model.initialize(train, offsets)
+        print(f"Initialized TimeMRA training periods: {model.backbone.periods}", flush=True)
+    optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), lr=args.learning_rate)
     history = []
     best_epoch = 0
     best_rmse = float("inf")
@@ -304,7 +339,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True, choices=(*UPSTREAM, "PATr", "LogTrans", *MULTIMODAL))
     parser.add_argument("--tslib", type=Path, default=Path("/tmp/scania-baselines/tslib"))
-    parser.add_argument("--model-source", type=Path, help="Local upstream checkout for TimeVLM or TimeMRA")
+    parser.add_argument("--model-source", type=Path,
+                        help="Local model dependency directory for TimeVLM, TimeMRA, or LogTrans")
+    parser.add_argument("--logtrans-sub-len", type=int,
+                        help="LogTrans restart interval in frames (default: half the window, minimum 2)")
     parser.add_argument("--cache-batch-size", type=int, default=128)
     parser.add_argument("--mra-gpt-layers", type=int, default=3)
     parser.add_argument("--mra-variables", type=int, help="Project telemetry to this many latent variables before TimeMRA")
@@ -313,6 +351,8 @@ def main():
     parser.add_argument("--output", type=Path, default=ROOT / "results/scania_rul/sequence_baselines_75_25")
     parser.add_argument("--window", type=int, default=20)
     parser.add_argument("--min-history-frames", type=int, default=1)
+    parser.add_argument("--min-vehicle-readouts", type=int, default=1,
+                        help="Minimum complete readouts per vehicle before splitting")
     parser.add_argument("--width", type=int, default=64)
     parser.add_argument("--heads", type=int, default=4)
     parser.add_argument("--blocks", type=int, default=2)
@@ -322,8 +362,8 @@ def main():
     parser.add_argument("--patience", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
-    if args.min_history_frames < 1:
-        parser.error("Minimum history frames must be positive")
+    if min(args.min_history_frames, args.min_vehicle_readouts) < 1:
+        parser.error("Minimum history and vehicle readout counts must be positive")
     if not torch.cuda.is_available():
         parser.error("CUDA GPU required for this benchmark")
     if args.model in MULTIMODAL and args.model_source is None:
@@ -332,7 +372,20 @@ def main():
         parser.error("TimeMRA layer count and latent variable count must be positive")
     if min(args.window, args.width, args.heads, args.blocks, args.batch_size, args.epochs, args.patience) <= 0 or args.width % args.heads:
         parser.error("Dimensions and training settings must be positive, and width must be divisible by heads")
-    rows, columns = load_trajectories(args.dataset, complete_case_telemetry=True)
+    if args.model == "LogTrans":
+        if args.model_source is None:
+            parser.error("Use --model-source for LogTrans")
+        if args.logtrans_sub_len is None:
+            args.logtrans_sub_len = max(2, args.window // 2)
+        if not 2 <= args.logtrans_sub_len <= args.window:
+            parser.error("LogTrans restart interval must be between 2 and the window length")
+        try:
+            validate_logtrans_source(args.model_source)
+        except ValueError as exc:
+            parser.error(str(exc))
+    rows, columns = load_trajectories(
+        args.dataset, complete_case_telemetry=True, min_vehicle_readouts=args.min_vehicle_readouts,
+    )
     train_ids, test_ids, fit_ids, val_ids = vehicle_split(rows[ID].unique(), args.seed, args.split)
     fit, val, train, test = (rows[rows[ID].isin(ids)] for ids in (fit_ids, val_ids, train_ids, test_ids))
     destination = args.output / args.model
@@ -348,13 +401,16 @@ def main():
         "model": args.model, "window": args.window, "features": len(columns), "width": args.width,
         "heads": args.heads, "blocks": args.blocks, "batch_size": args.batch_size, "learning_rate": args.learning_rate,
         "test_vehicles": test[ID].nunique(), "test_windows": len(test), "best_epoch": best,
-        "min_history_frames": args.min_history_frames,
+        "min_history_frames": args.min_history_frames, "min_vehicle_readouts": args.min_vehicle_readouts,
         "validation_rmse": next(r["validation_rmse"] for r in validation_history if r["epoch"] == best),
         "test_mse": mse, "test_rmse": mse ** 0.5, "seed": args.seed,
     }
     if args.model == "TimeMRA":
         metrics.update(gpt_layers=args.mra_gpt_layers, latent_variables=args.mra_variables or len(columns),
                        training_periods=model.backbone.periods)
+    if args.model == "LogTrans":
+        metrics.update(sparse_attention=True,
+                       restart_interval=args.logtrans_sub_len, query_key_kernel=3)
     (destination / "metrics.json").write_text(json.dumps(metrics, indent=2, allow_nan=False) + "\n")
     (destination / "history.json").write_text(json.dumps({"validation": validation_history, "refit": refit_history}, indent=2))
     test[[ID, TIME, "rul"]].assign(predicted_rul=prediction).to_csv(destination / "test_predictions.csv", index=False)

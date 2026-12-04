@@ -263,7 +263,9 @@ def parent(args):
         expected = (args.seed, args.epochs, args.patience, str(args.split.resolve()))
         stored = (split_info["seed"], split_info["early_stopping"]["maximum_epochs"],
                   split_info["early_stopping"]["patience"], split_info["split"])
-        if expected != stored or sorted(split_info.get("windows", [10, 20])) != sorted(args.windows):
+        if (expected != stored
+                or sorted(split_info.get("windows", [10, 20])) != sorted(args.windows)
+                or split_info.get("min_vehicle_readouts", 1) != args.min_vehicle_readouts):
             raise ValueError("Resume parameters do not match the existing run metadata")
         worker_history = split_info.get("worker_count_history", [split_info.get("workers", args.parallel)])
         if args.parallel not in worker_history:
@@ -272,7 +274,9 @@ def parent(args):
         split_info["workers"] = args.parallel
         write_json(metadata_path, split_info)
     else:
-        rows, columns = load_trajectories(args.dataset, complete_case_telemetry=True)
+        rows, columns = load_trajectories(
+            args.dataset, complete_case_telemetry=True, min_vehicle_readouts=args.min_vehicle_readouts,
+        )
         train_ids, test_ids, fit_ids, validation_ids = vehicle_split(rows[ID].unique(), args.seed, args.split)
         fit_rows = rows.loc[rows[ID].isin(fit_ids)]
         validation_rows = rows.loc[rows[ID].isin(validation_ids)]
@@ -293,6 +297,7 @@ def parent(args):
         write_json(prepared_dir / "preprocessing.json", prep_report)
         split_info = {
             "split": str(args.split.resolve()),
+            "min_vehicle_readouts": args.min_vehicle_readouts,
             "train_vehicles": len(train_ids),
             "fit_vehicles": len(fit_ids),
             "validation_vehicles": len(validation_ids),
@@ -461,6 +466,8 @@ def main():
     parser.add_argument("--parallel", type=int, default=6)
     parser.add_argument("--windows", type=int, nargs="+", choices=(10, 20), default=[10, 20])
     parser.add_argument("--max-head-block-product", type=int)
+    parser.add_argument("--min-vehicle-readouts", type=int, default=1,
+                        help="Minimum complete readouts per vehicle before splitting")
     parser.add_argument("--gpu-memory-mb", type=int, default=1800)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--max-configs-per-worker", type=int, default=30)
@@ -472,6 +479,8 @@ def main():
         return worker(args)
     if min(args.epochs, args.patience, args.parallel, args.max_configs_per_worker) < 1 or args.gpu_memory_mb < 0:
         parser.error("Epochs, patience and parallelism must be positive")
+    if args.min_vehicle_readouts < 1:
+        parser.error("Minimum vehicle readout count must be positive")
     if not args.windows or len(set(args.windows)) != len(args.windows):
         parser.error("Provide each requested window exactly once")
     if args.max_head_block_product is not None and args.max_head_block_product < 1:

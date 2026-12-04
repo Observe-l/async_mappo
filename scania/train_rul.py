@@ -18,7 +18,7 @@ FD001_SIGMA_SQUARED = 0.1
 FD001_EDGE_THRESHOLD = 0.5
 
 
-def load_trajectories(dataset_dir, complete_case_telemetry=False):
+def load_trajectories(dataset_dir, complete_case_telemetry=False, *, min_vehicle_readouts=1):
     tte = pd.read_csv(dataset_dir / "train_tte.csv")
     events = tte.loc[tte["in_study_repair"].eq(1), [ID, EVENT_TIME]]
     event_ids = pd.Index(events[ID])
@@ -39,6 +39,10 @@ def load_trajectories(dataset_dir, complete_case_telemetry=False):
     readouts["rul"] = readouts[EVENT_TIME] - readouts[TIME]
     if not np.isfinite(readouts["rul"]).all() or (readouts["rul"] < 0).any():
         raise ValueError("Every readout must have a finite, nonnegative time to repair")
+
+    if min_vehicle_readouts > 1:
+        vehicle_sizes = readouts.groupby(ID)[TIME].transform("size")
+        readouts = readouts.loc[vehicle_sizes.ge(min_vehicle_readouts)]
 
     if complete_case_telemetry:
         return readouts, sensor_columns
