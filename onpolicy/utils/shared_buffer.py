@@ -75,6 +75,11 @@ class SharedReplayBuffer(object):
             (self.episode_length, self.n_rollout_threads, num_agents, act_shape), dtype=np.float32)
         self.rewards = np.zeros(
             (self.episode_length, self.n_rollout_threads, num_agents, 1), dtype=np.float32)
+        self.transition_seconds = (
+            np.zeros_like(self.rewards, dtype=np.int64)
+            if (getattr(args, "scenario_name", None) == "scania_schedule"
+                or getattr(args, "simulation_time_discount", False)) else None
+        )
 
         self.masks = np.ones((self.episode_length + 1, self.n_rollout_threads, num_agents, 1), dtype=np.float32)
         self.bad_masks = np.ones_like(self.masks)
@@ -113,8 +118,11 @@ class SharedReplayBuffer(object):
         self.step = (self.step + 1) % self.episode_length
     
     def async_insert(self, share_obs, obs, rnn_states, rnn_states_critic, actions, action_log_probs,
-               value_preds, rewards, masks, bad_masks=None, active_masks=None, available_actions=None, active_agents=None):
+               value_preds, rewards, masks, bad_masks=None, active_masks=None, available_actions=None, active_agents=None,
+               elapsed_seconds=None):
         assert active_agents is not None
+        if self.transition_seconds is not None and elapsed_seconds is None:
+            raise ValueError("Elapsed seconds are required for duration-discounted transitions")
         for e, a, step in active_agents:
             step = int(step - 1)
             if step == -1:
@@ -153,6 +161,8 @@ class SharedReplayBuffer(object):
             self.action_log_probs[step, e, a] = action_log_probs[e, a].copy()
             self.value_preds[step, e, a] = value_preds[e, a].copy()
             self.rewards[step, e, a] = rewards[e, a].copy()
+            if self.transition_seconds is not None:
+                self.transition_seconds[step, e, a, 0] = elapsed_seconds[e, a]
             self.masks[step + 1] = masks[e, a].copy()
             if bad_masks is not None:
                 self.bad_masks[step + 1] = bad_masks[e, a].copy()
@@ -235,50 +245,58 @@ class SharedReplayBuffer(object):
         self.bad_masks[0] = self.bad_masks[-1].copy()
 
     def compute_returns(self, next_value, value_normalizer=None):
+        discounts = (
+            np.power(self.gamma, self.transition_seconds).astype(np.float32)
+            if self.transition_seconds is not None else None
+        )
         if self._use_proper_time_limits:
             if self._use_gae:
                 self.value_preds[-1] = next_value
                 gae = 0
                 for step in reversed(range(self.rewards.shape[0])):
+                    discount = self.gamma if discounts is None else discounts[step]
                     if self._use_popart or self._use_valuenorm:
                         # step + 1
-                        delta = self.rewards[step] + self.gamma * value_normalizer.denormalize(self.value_preds[step + 1]) * self.masks[step + 1]  \
+                        delta = self.rewards[step] + discount * value_normalizer.denormalize(self.value_preds[step + 1]) * self.masks[step + 1]  \
                             - value_normalizer.denormalize(self.value_preds[step])
-                        gae = delta + self.gamma * self.gae_lambda * gae * self.masks[step + 1] 
+                        gae = delta + discount * self.gae_lambda * gae * self.masks[step + 1]
                         gae = gae * self.bad_masks[step + 1]
                         self.returns[step] = gae + value_normalizer.denormalize(self.value_preds[step])
                     else:
-                        delta = self.rewards[step] + self.gamma * self.value_preds[step + 1] * self.masks[step + 1] - self.value_preds[step] 
-                        gae = delta + self.gamma * self.gae_lambda * self.masks[step + 1] * gae 
+                        delta = self.rewards[step] + discount * self.value_preds[step + 1] * self.masks[step + 1] - self.value_preds[step]
+                        gae = delta + discount * self.gae_lambda * self.masks[step + 1] * gae
                         gae = gae * self.bad_masks[step + 1]
                         self.returns[step] = gae + self.value_preds[step]
             else:
                 self.returns[-1] = next_value
                 for step in reversed(range(self.rewards.shape[0])):
+                    discount = self.gamma if discounts is None else discounts[step]
                     if self._use_popart or self._use_valuenorm:
-                        self.returns[step] = (self.returns[step + 1] * self.gamma * self.masks[step + 1] + self.rewards[step]) * self.bad_masks[step + 1] \
+                        self.returns[step] = (self.returns[step + 1] * discount * self.masks[step + 1] + self.rewards[step]) * self.bad_masks[step + 1] \
                                             + (1 - self.bad_masks[step + 1]) * value_normalizer.denormalize(self.value_preds[step]) 
                     else:
-                        self.returns[step] = (self.returns[step + 1] * self.gamma * self.masks[step + 1] + self.rewards[step]) * self.bad_masks[step + 1] \
+                        self.returns[step] = (self.returns[step + 1] * discount * self.masks[step + 1] + self.rewards[step]) * self.bad_masks[step + 1] \
                                             + (1 - self.bad_masks[step + 1]) * self.value_preds[step]
         else:
             if self._use_gae:
                 self.value_preds[-1] = next_value
                 gae = 0
                 for step in reversed(range(self.rewards.shape[0])):
+                    discount = self.gamma if discounts is None else discounts[step]
                     if self._use_popart or self._use_valuenorm:
-                        delta = self.rewards[step] + self.gamma * value_normalizer.denormalize(self.value_preds[step + 1]) * self.masks[step + 1] \
+                        delta = self.rewards[step] + discount * value_normalizer.denormalize(self.value_preds[step + 1]) * self.masks[step + 1] \
                             - value_normalizer.denormalize(self.value_preds[step])
-                        gae = delta + self.gamma * self.gae_lambda * self.masks[step + 1] * gae 
+                        gae = delta + discount * self.gae_lambda * self.masks[step + 1] * gae
                         self.returns[step] = gae + value_normalizer.denormalize(self.value_preds[step]) 
                     else:
-                        delta = self.rewards[step] + self.gamma * self.value_preds[step + 1] * self.masks[step + 1] - self.value_preds[step] 
-                        gae = delta + self.gamma * self.gae_lambda * self.masks[step + 1] * gae 
+                        delta = self.rewards[step] + discount * self.value_preds[step + 1] * self.masks[step + 1] - self.value_preds[step]
+                        gae = delta + discount * self.gae_lambda * self.masks[step + 1] * gae
                         self.returns[step] = gae + self.value_preds[step]
             else:
                 self.returns[-1] = next_value
                 for step in reversed(range(self.rewards.shape[0])):
-                    self.returns[step] = self.returns[step + 1] * self.gamma * self.masks[step + 1] + self.rewards[step]
+                    discount = self.gamma if discounts is None else discounts[step]
+                    self.returns[step] = self.returns[step + 1] * discount * self.masks[step + 1] + self.rewards[step]
 
     def feed_forward_generator(self, advantages, num_mini_batch=None, mini_batch_size=None):
         episode_length, n_rollout_threads, num_agents = self.rewards.shape[0:3]

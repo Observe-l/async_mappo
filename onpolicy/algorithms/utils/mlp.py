@@ -56,7 +56,8 @@ class MLPBase(nn.Module):
     def __init__(self, args, obs_shape, use_attn_internal=False, use_cat_self=True):
         super(MLPBase, self).__init__()
 
-        self._use_feature_normalization = args.use_feature_normalization
+        # LayerNorm over a single feature would erase its value.
+        self._use_feature_normalization = args.use_feature_normalization and obs_shape[0] > 1
         self._use_orthogonal = args.use_orthogonal
         self._activation_id = args.activation_id
         self._use_attn = args.use_attn

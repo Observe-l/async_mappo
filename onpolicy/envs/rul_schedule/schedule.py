@@ -5,24 +5,30 @@ from pathlib import Path
 from csv import writer
 from onpolicy.envs.rul_schedule.truck import Truck
 from onpolicy.envs.rul_schedule.factory import Factory, Producer
-from onpolicy.envs.rul_schedule.rul_gen import predictor
+from onpolicy.envs.rul_schedule.rul_playback import load_trajectories
 import datetime
 
 class async_scheduling(object):
+    episode_tick_limit = None
+    apply_recovery_reward_override = True
+
     def __init__(self, args):
         self.truck_num = args.num_agents
         self.factory_num = 50
         self.use_rul_agent = args.use_rul_agent
         self.rul_threshold = args.rul_threshold
         self.rul_state = args.rul_state
-        print("RUL threshold: ", self.rul_threshold)
+        self.legacy_cmapss = getattr(args, "cmapss_legacy_env", False)
+        if self.use_rul_agent:
+            print("RUL threshold: ", self.rul_threshold)
+        else:
+            print("Maintenance is selected by the policy.")
 
         self.init_env()
         obs_space = {}
         share_obs_space = {}
         self.observation_space = []
         self.action_space = {}
-        self.predictor = predictor()
         obs = self._get_obs()
         share_obs_dim = 0
         for agent_id, tmp_obs in obs.items():
@@ -42,7 +48,8 @@ class async_scheduling(object):
         # Create path with current date
         current_date = datetime.datetime.now().strftime('%Y-%m-%d-%H-%M')
         repo_root = Path(__file__).resolve().parents[3]
-        self.path = str(repo_root / 'results' / args.exp_type / 'async_mappo' / current_date)
+        output_root = getattr(args, "output_root", None) or repo_root / "results"
+        self.path = str(output_root / args.exp_type / "async_mappo" / current_date)
         Path(self.path).mkdir(parents=True, exist_ok=True)
         
     
@@ -66,14 +73,14 @@ class async_scheduling(object):
         # Run the sumo until any of the agents are avaiable
         sumo_flag = True
         step_length = 0
-        while sumo_flag:
+        while sumo_flag and (self.episode_tick_limit is None or self.episode_len < self.episode_tick_limit):
             self.producer.produce_step()
             # sumo_flag = not any([tmp_truck.operable_flag for tmp_truck in self.truck_agents])
             step_length += 1
             self.episode_len += 1
             for tmp_truck in self.truck_agents:
                 if tmp_truck.operable_flag:
-                    tmp_truck.rul = self.predictor.predict(tmp_truck.eng_obs)
+                    self._update_rul(tmp_truck)
                     if self.use_rul_agent and tmp_truck.rul < self.rul_threshold:
                         tmp_truck.maintain()
                         # Record when make maintain
@@ -90,9 +97,9 @@ class async_scheduling(object):
         self.flag_reset()
         # Save the results
         self.save_results(self.episode_len, step_length, action_dict, rewards)
-        if self.episode_len >= 30 * 24 * 3600:
+        if self.episode_len >= (self.episode_tick_limit or 30 * 24 * 3600):
             self.done = np.array([True for _ in range(self.truck_num)])
-        return obs, rewards, self.done, {}
+        return obs, rewards, self.done, {"step_length": step_length}
 
     
     def _set_action(self, action_dict:dict):
@@ -124,7 +131,7 @@ class async_scheduling(object):
         for tmp_factory in self.factory.values():
             # Get the storage of material and product
             if tmp_factory.material_num is None:
-                material_storage = []
+                material_storage = [0] if self.legacy_cmapss else []
             else:
                 material_storage = list(tmp_factory.material_num.values())
             product_storage = tmp_factory.product_num
@@ -136,18 +143,19 @@ class async_scheduling(object):
         # Generate observation for those operable trucks
         operable_trucks = [tmp_truck for tmp_truck in self.truck_agents if tmp_truck.operable_flag]
         for tmp_truck in operable_trucks:
-            # Get the destination of all possiable route
-            # distance = [value for key, value in tmp_truck.map_distance.items() if key.startswith(tmp_truck.position + '_to_')]
-            distance = [tmp_truck.map_distance[f'{tmp_truck.position}_to_Factory{i}'] for i in range(50)]
-            # Current position
             position = int(tmp_truck.position[7:])
-            # The transported product
             product = tmp_truck.get_truck_product()
-            agent_id = int(tmp_truck.id.split('_')[1])
-            if self.rul_state:
-                observation[agent_id] = np.concatenate([[tmp_truck.rul]]+[queue_obs]+[distance]+[[position]]+[[product]])
+            if self.legacy_cmapss:
+                prefix = tmp_truck.position + "_to_"
+                distance = [value for route, value in tmp_truck.map_distance.items() if route.startswith(prefix)]
+                cargo_state = [position, tmp_truck.weight, product]
             else:
-                observation[agent_id] = np.concatenate([queue_obs]+[distance]+[[position]]+[[product]])
+                distance = [tmp_truck.map_distance[f"{tmp_truck.position}_to_Factory{i}"]
+                            for i in range(self.factory_num)]
+                cargo_state = [position, product]
+            agent_id = int(tmp_truck.id.split("_")[1])
+            rul = [tmp_truck.rul] if self.rul_state else []
+            observation[agent_id] = np.concatenate([rul, queue_obs, distance, cargo_state])
         return observation
     
     def _get_reward(self):
@@ -158,13 +166,12 @@ class async_scheduling(object):
             agent_id = int(tmp_truck.id.split('_')[1])
             if tmp_truck.operable_flag:
                 rew[agent_id, 0] = self._single_reward(tmp_truck)
-                '''No reward when truck is broken or maintain'''
-                if tmp_truck.recover_flag == 1:
-                    rew[agent_id, 0] = 0
-                    tmp_truck.recover_flag = 0
-                elif tmp_truck.recover_flag == 2:
-                    rew[agent_id, 0] = -50
-                    tmp_truck.recover_flag = 0
+                if self.apply_recovery_reward_override:
+                    if tmp_truck.recover_flag == 1:
+                        rew[agent_id, 0] = 0
+                    elif tmp_truck.recover_flag == 2:
+                        rew[agent_id, 0] = -50
+                tmp_truck.recover_flag = 0
             # if agent_id in self.invalid:
             #     rew[agent_id, 0] = -50
             tmp_truck.cumulate_reward += rew[agent_id, 0]
@@ -210,10 +217,26 @@ class async_scheduling(object):
         rew = rew_final_product + rew_short - rew_driving - rew_ass - psq
         return rew
 
+    def close(self):
+        pass
+
+    def _update_rul(self, truck):
+        truck.rul = float(truck.rul_trajectory[min(truck.eng_vary_time, truck.eng_len - 1)])
+
+    def _make_truck(self, truck_id, map_data):
+        return Truck(truck_id=truck_id, map_data=map_data, random_empty_dispatch=self.legacy_cmapss,
+                     rul_trajectories=load_trajectories(self.legacy_cmapss))
+
     def init_env(self):
         '''Generate trucks and factories'''
         map_data = np.load("onpolicy/envs/rul_schedule/50f.npy",allow_pickle=True).item()
-        self.truck_agents = [Truck(truck_id=f'truck_{i}', map_data=map_data) for i in range(self.truck_num)]
+        if self.legacy_cmapss:
+            for key in ("time", "distance"):
+                map_data[key] = {
+                    route: value for route, value in map_data[key].items()
+                    if route.split("_to_")[0] != route.split("_to_")[1]
+                }
+        self.truck_agents = [self._make_truck(f'truck_{i}', map_data) for i in range(self.truck_num)]
         # self.factory = [Factory(factory_id=f'factory_{i}', product=f'P{i}') for i in range(self.factory_num)]
         self.factory = {f'Factory{i}': Factory(factory_id=f'Factory{i}', product=f'P{i}') for i in range(self.factory_num)}
 

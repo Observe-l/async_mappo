@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 import sys
 import os
+import random
 import wandb
 import socket
 import setproctitle
@@ -18,7 +19,9 @@ from onpolicy.envs.env_wrappers import ScheduleEnv
 def make_train_env(all_args):
     def get_env_fn(rank):
         def init_env():
-            if all_args.scenario_name == "rul_schedule":
+            if all_args.scenario_name == "scania_schedule":
+                from onpolicy.envs.scania_schedule.schedule import async_scheduling
+            elif all_args.scenario_name == "rul_schedule":
                 from onpolicy.envs.rul_schedule.schedule import async_scheduling
             elif all_args.scenario_name == "map_schedule":
                 from onpolicy.envs.schedule.map_schedule import async_scheduling
@@ -34,7 +37,9 @@ def make_train_env(all_args):
 def make_eval_env(all_args):
     def get_env_fn(rank):
         def init_env():
-            if all_args.scenario_name == "rul_schedule":
+            if all_args.scenario_name == "scania_schedule":
+                from onpolicy.envs.scania_schedule.schedule import async_scheduling
+            elif all_args.scenario_name == "rul_schedule":
                 from onpolicy.envs.rul_schedule.schedule import async_scheduling
             elif all_args.scenario_name == "map_schedule":
                 from onpolicy.envs.schedule.map_schedule import async_scheduling
@@ -108,11 +113,41 @@ def parse_args(args, parser):
     # RUL prediction
     parser.add_argument('--rul_state', default = True, action='store_true', help="Use RUL in state")
     parser.add_argument('--use_rul_agent', default = True, action='store_true', help="Use agent to predict RUL")
-    parser.add_argument('--rul_threshold', default = 7, type=float, help="RUL threshold, if 0, use RL to predict RUL")
+    parser.add_argument('--learn_maintenance', action='store_true',
+                        help="Let the policy choose maintenance instead of using a RUL threshold")
+    parser.add_argument('--scania_warmup_rul', type=float, default=200.0,
+                        help="Scania RUL observation before the first complete input window")
+    parser.add_argument('--scania_random_empty_dispatch', action='store_true',
+                        help="Send Scania trucks to a random raw-material factory after unloading")
+    parser.add_argument('--scania_cmapss_episode_stop', action='store_true',
+                        help="Use the C-MAPSS decision cap and simulation horizon for Scania episodes")
+    parser.add_argument('--scania_position_only', action='store_true',
+                        help="Use only the current factory ID as each Scania truck's observation")
+    parser.add_argument('--rul_threshold', default = 7, type=float, help="RUL threshold for automatic maintenance")
+    parser.add_argument('--cmapss_legacy_env', action='store_true',
+                        help="Use the exp observation and empty-truck dispatch in the C-MAPSS environment")
+    parser.add_argument('--simulation_time_discount', action='store_true',
+                        help="Discount shared async rollouts by elapsed simulation seconds")
+    parser.add_argument('--output_root', type=Path, help="Root directory for simulation logs and policy outputs")
     parser.add_argument('--exp_type', type=str, default='rul_threshold_7', help="experiment name")
 
     all_args = parser.parse_known_args(args)[0]
 
+    if all_args.simulation_time_discount and (
+            not all_args.share_policy or all_args.scenario_name not in ("rul_schedule", "scania_schedule")):
+        parser.error("--simulation_time_discount requires --share_policy with rul_schedule or scania_schedule")
+    if all_args.cmapss_legacy_env and all_args.scenario_name != "rul_schedule":
+        parser.error("--cmapss_legacy_env requires rul_schedule")
+    if all_args.scania_random_empty_dispatch and all_args.scenario_name != "scania_schedule":
+        parser.error("--scania_random_empty_dispatch requires scania_schedule")
+    if all_args.scania_cmapss_episode_stop and all_args.scenario_name != "scania_schedule":
+        parser.error("--scania_cmapss_episode_stop requires scania_schedule")
+    if all_args.scania_position_only and all_args.scenario_name != "scania_schedule":
+        parser.error("--scania_position_only requires scania_schedule")
+    if all_args.learn_maintenance:
+        all_args.use_rul_agent = False
+    if not np.isfinite(all_args.scania_warmup_rul) or all_args.scania_warmup_rul < 0:
+        parser.error("--scania_warmup_rul must be finite and nonnegative")
     return all_args
 
 
@@ -141,8 +176,10 @@ def main(args):
         torch.set_num_threads(all_args.n_training_threads)
 
     # run dir
-    run_dir = Path(os.path.split(os.path.dirname(os.path.abspath(__file__)))[
-                   0] + "/results") / all_args.env_name / all_args.scenario_name / all_args.algorithm_name / all_args.experiment_name
+    if all_args.output_root is None:
+        run_dir = Path(__file__).resolve().parent.parent / "results" / all_args.env_name / all_args.scenario_name / all_args.algorithm_name / all_args.experiment_name
+    else:
+        run_dir = all_args.output_root / all_args.exp_type / "policy"
     if not run_dir.exists():
         os.makedirs(str(run_dir))
 
@@ -175,6 +212,8 @@ def main(args):
     torch.manual_seed(all_args.seed)
     torch.cuda.manual_seed_all(all_args.seed)
     np.random.seed(all_args.seed)
+    if all_args.scenario_name == "scania_schedule" or all_args.cmapss_legacy_env:
+        random.seed(all_args.seed)
 
     # env init
     envs = make_train_env(all_args)

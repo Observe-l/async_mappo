@@ -16,7 +16,11 @@ class ScheduleRunner(Runner):
         super(ScheduleRunner, self).__init__(config)
         self.max_steps = self.all_args.max_steps
         self.async_control = AsyncControl(num_envs=self.n_rollout_threads,num_agents=self.num_agents)
-        self.max_rewards = 0
+        self.use_scania_time_horizon = (
+            self.all_args.scenario_name == "scania_schedule"
+            and not getattr(self.all_args, "scania_cmapss_episode_stop", False)
+        )
+        self.max_rewards = -np.inf if self.buffer.transition_seconds is not None else 0
     
     def run(self):
         start = time.time()
@@ -25,6 +29,7 @@ class ScheduleRunner(Runner):
             values, actions, action_log_probs, rnn_states, rnn_states_critic, action_env = self.warmup()
             self.async_control.reset()
             period_rewards = np.zeros((self.n_rollout_threads, self.num_agents, 1))
+            period_seconds = np.zeros((self.n_rollout_threads, self.num_agents), dtype=np.int64) if self.buffer.transition_seconds is not None else None
             if self.use_linear_lr_decay:
                 self.trainer.policy.lr_decay(episode, episodes)
             
@@ -33,16 +38,32 @@ class ScheduleRunner(Runner):
                 dict_obs, rewards, dones, infos = self.envs.step(action_env)
                 # Sum up the reward
                 period_rewards += rewards
+                if period_seconds is not None:
+                    period_seconds += np.array([info["step_length"] for info in infos])[:, None]
+                if self.use_scania_time_horizon and np.any(np.all(dones, axis=-1)):
+                    # Close in-flight decisions at the horizon using the last
+                    # available observation for trucks still driving or in repair.
+                    for e in np.flatnonzero(np.all(dones, axis=-1)):
+                        dict_obs[e] = {
+                            a: dict_obs[e].get(a, self.obs_buf[e, a])
+                            for a in range(self.num_agents)
+                        }
+                    self.async_control.step(dict_obs, action_env)
+                    data = dict_obs, period_rewards, dones, infos, values, actions, action_log_probs, rnn_states, rnn_states_critic
+                    self.insert(data, self.async_control.active_agents(), period_seconds)
+                    break
                 # Use async_control to indicate whether which agent is active
                 self.async_control.step(dict_obs, action_env)
                 
 
                 if np.any(self.async_control.active):
                     data = dict_obs, period_rewards, dones, infos, values, actions, action_log_probs, rnn_states, rnn_states_critic
-                    self.insert(data, self.async_control.active_agents())
+                    self.insert(data, self.async_control.active_agents(), period_seconds)
                     # Reset these new actions' rewards to 0
                     for e, a, step in self.async_control.active_agents():
                         period_rewards[e, a, 0] = 0
+                        if period_seconds is not None:
+                            period_seconds[e, a] = 0
                     
                     # Compute the new actions, update all the vaiables
                     par_values, par_actions, par_action_log_probs, par_rnn_states, par_rnn_states_critic, action_env = self.async_collect(self.async_control.active_agents())
@@ -66,7 +87,11 @@ class ScheduleRunner(Runner):
                         if np.all(env_done):
                             done_flag = True
                 max_step = np.max(self.async_control.cnt)
-                if (max_step >= self.max_steps) or done_flag:
+                if done_flag:
+                    break
+                if max_step >= self.max_steps:
+                    if self.use_scania_time_horizon:
+                        raise RuntimeError("Scania rollout buffer filled before 168 hours; increase --max_steps")
                     break
             
             self.buffer.update_mask(self.async_control.cnt)
@@ -219,7 +244,7 @@ class ScheduleRunner(Runner):
         next_values = np.array(np.split(_t2n(next_values), self.n_rollout_threads))
         self.buffer.compute_returns(next_values, self.trainer.value_normalizer)
 
-    def insert(self, data, active_agents):
+    def insert(self, data, active_agents, elapsed_seconds=None):
         dict_obs, rewards, dones, infos, values, actions, action_log_probs, rnn_states, rnn_states_critic = data
         dones_env = np.all(dones, axis=-1)
 
@@ -233,4 +258,5 @@ class ScheduleRunner(Runner):
         
         obs, share_obs = self._convert(dict_obs)
 
-        self.buffer.async_insert(share_obs, obs, rnn_states, rnn_states_critic, actions, action_log_probs, values, rewards, masks, active_agents=active_agents)
+        self.buffer.async_insert(share_obs, obs, rnn_states, rnn_states_critic, actions, action_log_probs, values, rewards, masks, active_agents=active_agents,
+                                 elapsed_seconds=elapsed_seconds)

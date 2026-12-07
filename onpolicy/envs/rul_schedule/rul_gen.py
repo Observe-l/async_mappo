@@ -11,6 +11,8 @@ from pathlib import Path
 import os
 import time
 from typing import Optional
+from tempfile import TemporaryDirectory
+from zipfile import ZipFile
 # %matplotlib inline
 import tensorflow as tf
 from scipy.sparse.linalg import eigs
@@ -228,6 +230,8 @@ class PositionEmbeddingLayer(layers.Layer):
 #GCPATr Model
 @tf.keras.utils.register_keras_serializable()
 class GCPATr(keras.Model):
+    historical_attention = False
+
     def __init__(self, num_features, seq_len, num_attn_heads, hidden_layer_dim, num_transformer_blocks,
                  adjacency=None, graph_terms=3, **kwargs):
         super().__init__(**kwargs)
@@ -352,7 +356,7 @@ class GCPATr(keras.Model):
                 tmul_a = blk['tq'][i](tf.transpose(sft_s_a, perm=[0, 2, 1]))
 
                 # Computing attention augmented values for each time step and each training sample (a_x : batch_size x time_steps x dim)
-                auv = tf.matmul(sft_s_a, xv, transpose_a=True)
+                auv = tf.matmul(sft_s_a, xv, transpose_a=not self.historical_attention)
 
                 # Temporal Information Fusion
                 r = tf.concat([tf.expand_dims(auv, 3), tf.expand_dims(xv, 3)], 3)
@@ -439,11 +443,19 @@ class predictor():
                         "PositionEmbeddingLayer": PositionEmbeddingLayer,
                         "SpatialConvLayer": SpatialConvLayer
                         }
-        self.model = tf.keras.models.load_model(
-                model_path,
-                custom_objects=custom_objects
-                )
-    
+        checkpoint = Path(model_path)
+        members = ("config.json", "metadata.json", "model.weights.h5")
+        if checkpoint.is_dir() and all((checkpoint / name).is_file() for name in members):
+            # Keras 3.5 reads the zipped .keras form of this checkpoint.
+            with TemporaryDirectory() as tmp:
+                archive = Path(tmp) / "model.keras"
+                with ZipFile(archive, "w") as model_zip:
+                    for name in members:
+                        model_zip.write(checkpoint / name, arcname=name)
+                self.model = keras.models.load_model(archive, custom_objects=custom_objects, compile=False)
+        else:
+            self.model = keras.models.load_model(checkpoint, custom_objects=custom_objects, compile=False)
+
     def predict(self, obs):
         if len(obs) < self.lw:
             return 125.0

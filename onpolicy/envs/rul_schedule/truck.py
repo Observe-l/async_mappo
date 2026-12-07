@@ -1,12 +1,16 @@
 import numpy as np
 import random
 from pathlib import Path
+from .rul_playback import ENGINE_COUNT, WARMUP_RUL
 
 class Truck(object):
     def __init__(self, truck_id:str = 'truck_0', capacity:float = 5.0, weight:float = 0.0,\
-                 state:str = 'waiting', product:str = 'P1', eng_time:int = 500, lw:int = 40, maintain_time:int = 6*3600, broken_time:int = 2*24*3600, map_data:dict = None) -> None:
+                 state:str = 'waiting', product:str = 'P1', eng_time:int = 500, lw:int = 40, maintain_time:int = 6*3600, broken_time:int = 2*24*3600, map_data:dict = None,
+                 random_empty_dispatch:bool = False, rul_trajectories=None) -> None:
         self.id = truck_id
         self.capacity = capacity
+        self.random_empty_dispatch = random_empty_dispatch
+        self.rul_trajectories = rul_trajectories
         # Time delay of loading and unloading
         self.load_time = 600
         # Read data from sumo
@@ -53,17 +57,8 @@ class Truck(object):
         self.driving_time = 0
         self.eng_vary_time = 0
 
-        # Random select an engineer ID
-        self.eng_id = random.randint(1, 100)
-        repo_root = Path(__file__).resolve().parents[3]
-        engine_path = repo_root / 'models' / 'cisco_engine_data' / f'engine_{self.eng_id}.npz'
-        self.eng_state = np.load(str(engine_path))['arr_0']
-        self.eng_len = self.eng_state.shape[0]
-        self.rul = 125
-        # The engine state is a time series data, so we need to set the slide window
-        self.eng_obs = []
-        self.eng_add_obs(self.eng_state[self.driving_time, :])
-        
+        self._reset_engine()
+
         # Recover time
         self.recover_time = 0
         '''
@@ -93,21 +88,28 @@ class Truck(object):
         self.driving_time = 0
         self.eng_vary_time = 0
 
+        self._reset_engine()
+
+        # Recover time
+        self.recover_time = 0
+
+
+    def _reset_engine(self):
         # Random select an engineer ID
-        self.eng_id = random.randint(1, 100)
+        self.eng_id = random.randint(1, ENGINE_COUNT)
+        self.rul = WARMUP_RUL
+        if self.rul_trajectories is not None:
+            self.rul_trajectory = self.rul_trajectories[self.eng_id - 1]
+            self.eng_len = len(self.rul_trajectory)
+            return
         repo_root = Path(__file__).resolve().parents[3]
         engine_path = repo_root / 'models' / 'cisco_engine_data' / f'engine_{self.eng_id}.npz'
         self.eng_state = np.load(str(engine_path))['arr_0']
         self.eng_len = self.eng_state.shape[0]
-        self.rul = 125
         # The engine state is a time series data, so we need to set the slide window
         self.eng_obs = []
         self.eng_add_obs(self.eng_state[self.driving_time, :])
-        
-        # Recover time
-        self.recover_time = 0
 
-    
     def truck_step(self) -> None:
         '''
         Update the status of the truck
@@ -128,8 +130,11 @@ class Truck(object):
                 self.operable_flag = True
             # Randomly select a destination to get raw materials
             elif self.load_time <= 0 and self.weight == 0:
-                self.state = 'waiting'
-                self.operable_flag = True
+                if self.random_empty_dispatch:
+                    self.delivery(f"Factory{random.randint(0, 44)}")
+                else:
+                    self.state = 'waiting'
+                    self.operable_flag = True
         # Check the truck in the delivery state arrive the destination or not
         # If arrived, change the state to waiting (empty) or arrived (loaded)
         elif self.state == 'delivery':
@@ -144,17 +149,7 @@ class Truck(object):
                 else:
                     self.state = 'arrived'
                     self.operable_flag = False
-            '''Update the engine state'''
-            self.driving_time += 1
-            if self.driving_time % self.eng_time == 0:
-                self.eng_vary_time += 1
-                if self.eng_vary_time < self.eng_len:
-                    self.eng_add_obs(self.eng_state[self.eng_vary_time, :])
-                elif self.eng_vary_time > self.eng_len:
-                    self.broken_flag = True
-                    self.operable_flag = False
-                    self.state = 'repair'
-                    self.recover_flag = 2
+            self._advance_engine()
         # Repair the truck
         elif self.state == 'repair':
             self.recover_time += 1
@@ -165,6 +160,19 @@ class Truck(object):
             if self.recover_time >= self.maintain_time:
                 self.recover()
     
+    def _advance_engine(self):
+        self.driving_time += 1
+        if self.driving_time % self.eng_time == 0:
+            self.eng_vary_time += 1
+            if self.eng_vary_time < self.eng_len:
+                if self.rul_trajectories is None:
+                    self.eng_add_obs(self.eng_state[self.eng_vary_time, :])
+            elif self.eng_vary_time > self.eng_len:
+                self.broken_flag = True
+                self.operable_flag = False
+                self.state = 'repair'
+                self.recover_flag = 2
+
     def delivery(self, destination:str) -> None:
         '''
         Select a route, change the state, reset time

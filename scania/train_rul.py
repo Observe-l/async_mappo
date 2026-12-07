@@ -203,7 +203,7 @@ def train_transformer(train, validation, args, epochs, output_dir=None, test=Non
 
 
 def make_gcpatr(num_features, window, adjacency, learning_rate, seed, keras_jit,
-                 blocks=3, heads=3, graph_terms=3):
+                 blocks=2, heads=6, graph_terms=6):
     import tensorflow as tf
     from onpolicy.envs.rul_schedule.rul_gen import GCPATr
 
