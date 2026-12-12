@@ -109,6 +109,12 @@ def parse_args(args, parser):
     parser.add_argument('--asynch', default=True, action='store_true', help="asynchronized execution")
 
     parser.add_argument('--reset_buffer', default = False, action='store_true', help="Use RUL in state")
+    parser.add_argument('--async_batch_transitions', type=int, default=0,
+                        help="Collect complete Scania episodes up to this PPO transition budget")
+    parser.add_argument('--latest_checkpoint', type=Path,
+                        help="Save a resumable training checkpoint after each completed episode")
+    parser.add_argument('--resume_checkpoint', type=Path,
+                        help="Resume asynchronous PPO from a trusted training checkpoint")
 
     # RUL prediction
     parser.add_argument('--rul_state', default = True, action='store_true', help="Use RUL in state")
@@ -117,21 +123,46 @@ def parse_args(args, parser):
                         help="Let the policy choose maintenance instead of using a RUL threshold")
     parser.add_argument('--scania_warmup_rul', type=float, default=200.0,
                         help="Scania RUL observation before the first complete input window")
+    parser.add_argument('--scania_rul_step_seconds', type=int,
+                        help="Driving seconds per Scania dataset time step (default: 600)")
     parser.add_argument('--scania_random_empty_dispatch', action='store_true',
                         help="Send Scania trucks to a random raw-material factory after unloading")
     parser.add_argument('--scania_cmapss_episode_stop', action='store_true',
                         help="Use the C-MAPSS decision cap and simulation horizon for Scania episodes")
+    parser.add_argument('--scania_episode_hours', type=int,
+                        help="Override the Scania simulation-hour limit")
     parser.add_argument('--scania_position_only', action='store_true',
                         help="Use only the current factory ID as each Scania truck's observation")
+    parser.add_argument('--scania_cmapss_observation', action='store_true',
+                        help="Use the 243-feature C-MAPSS observation layout for Scania")
+    parser.add_argument('--scania_discount_exclude_downtime', action='store_true',
+                        help="Pause each truck's discount clock during maintenance and repair")
     parser.add_argument('--rul_threshold', default = 7, type=float, help="RUL threshold for automatic maintenance")
+    parser.add_argument('--unload_reward_coefficient', type=float, default=0.5,
+                        help="Individual reward per unit of cargo unloaded")
     parser.add_argument('--cmapss_legacy_env', action='store_true',
                         help="Use the exp observation and empty-truck dispatch in the C-MAPSS environment")
-    parser.add_argument('--simulation_time_discount', action='store_true',
-                        help="Discount shared async rollouts by elapsed simulation seconds")
+    discount = parser.add_mutually_exclusive_group()
+    discount.add_argument('--simulation_time_discount', action='store_true',
+                          help="Discount shared async rollouts by elapsed simulation seconds")
+    discount.add_argument('--step_discount', action='store_true',
+                          help="Discount by decision steps, overriding the Scania time-discount default")
     parser.add_argument('--output_root', type=Path, help="Root directory for simulation logs and policy outputs")
     parser.add_argument('--exp_type', type=str, default='rul_threshold_7', help="experiment name")
 
     all_args = parser.parse_known_args(args)[0]
+    if not np.isfinite(all_args.unload_reward_coefficient) or all_args.unload_reward_coefficient < 0:
+        parser.error("--unload_reward_coefficient must be finite and nonnegative")
+    if all_args.latest_checkpoint or all_args.resume_checkpoint:
+        if not all_args.async_batch_transitions or all_args.use_single_network or all_args.algorithm_name != "mappo":
+            parser.error("Training checkpoints require the shared asynchronous MAPPO batch mode")
+        if all_args.resume_checkpoint and all_args.model_dir:
+            parser.error("--resume_checkpoint and --model_dir cannot be combined")
+    if all_args.async_batch_transitions and (
+            all_args.async_batch_transitions < 0 or all_args.scenario_name != "scania_schedule"
+            or not all_args.share_policy or all_args.n_rollout_threads != 1
+            or not all_args.use_recurrent_policy or not all_args.use_gae):
+        parser.error("--async_batch_transitions requires a positive budget, Scania, one rollout environment, shared recurrent PPO and GAE")
 
     if all_args.simulation_time_discount and (
             not all_args.share_policy or all_args.scenario_name not in ("rul_schedule", "scania_schedule")):
@@ -142,12 +173,24 @@ def parse_args(args, parser):
         parser.error("--scania_random_empty_dispatch requires scania_schedule")
     if all_args.scania_cmapss_episode_stop and all_args.scenario_name != "scania_schedule":
         parser.error("--scania_cmapss_episode_stop requires scania_schedule")
+    if all_args.scania_episode_hours is not None and (
+            all_args.scenario_name != "scania_schedule" or all_args.scania_episode_hours <= 0):
+        parser.error("--scania_episode_hours requires scania_schedule and a positive integer")
     if all_args.scania_position_only and all_args.scenario_name != "scania_schedule":
         parser.error("--scania_position_only requires scania_schedule")
+    if (all_args.scania_cmapss_observation or all_args.scania_discount_exclude_downtime) and all_args.scenario_name != "scania_schedule":
+        parser.error("Scania observation and downtime options require scania_schedule")
+    if all_args.scania_cmapss_observation and all_args.scania_position_only:
+        parser.error("Choose either the C-MAPSS observation layout or position only")
+    if all_args.scania_discount_exclude_downtime and not all_args.simulation_time_discount:
+        parser.error("--scania_discount_exclude_downtime requires --simulation_time_discount")
     if all_args.learn_maintenance:
         all_args.use_rul_agent = False
     if not np.isfinite(all_args.scania_warmup_rul) or all_args.scania_warmup_rul < 0:
         parser.error("--scania_warmup_rul must be finite and nonnegative")
+    if all_args.scania_rul_step_seconds is not None and (
+            all_args.scenario_name != "scania_schedule" or all_args.scania_rul_step_seconds <= 0):
+        parser.error("--scania_rul_step_seconds requires scania_schedule and a positive integer")
     return all_args
 
 

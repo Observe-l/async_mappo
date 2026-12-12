@@ -77,8 +77,10 @@ class SharedReplayBuffer(object):
             (self.episode_length, self.n_rollout_threads, num_agents, 1), dtype=np.float32)
         self.transition_seconds = (
             np.zeros_like(self.rewards, dtype=np.int64)
-            if (getattr(args, "scenario_name", None) == "scania_schedule"
-                or getattr(args, "simulation_time_discount", False)) else None
+            if not getattr(args, "step_discount", False) and (
+                getattr(args, "scenario_name", None) == "scania_schedule"
+                or getattr(args, "simulation_time_discount", False)
+            ) else None
         )
 
         self.masks = np.ones((self.episode_length + 1, self.n_rollout_threads, num_agents, 1), dtype=np.float32)
@@ -638,6 +640,13 @@ class SharedReplayBuffer(object):
             adv_targ = _flatten(L, N, adv_targ)
 
             yield share_obs_batch, obs_batch, rnn_states_batch, rnn_states_critic_batch, actions_batch, value_preds_batch, return_batch, masks_batch, active_masks_batch, old_action_log_probs_batch, adv_targ, available_actions_batch
+
+    def begin_async_episode(self):
+        """Reinitialize episode starts. Fresh writes replace all valid trajectory slots."""
+        self.update_step.fill(-1)
+        self.rnn_states[0].fill(0)
+        self.rnn_states_critic[0].fill(0)
+        self.masks[0].fill(0)
 
     def reset_buffer(self):
         self.step = 0

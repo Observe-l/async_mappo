@@ -5,6 +5,8 @@ import numpy as np
 from onpolicy.utils.util import update_linear_schedule, get_shape_from_act_space
 from onpolicy.runner.shared.base_runner import Runner
 from onpolicy.envs.rul_schedule.asynccontrol import AsyncControl
+from onpolicy.utils.async_episode_batch import AsyncEpisodeBatch
+from onpolicy.runner.shared import async_training_checkpoint
 import torch
 import torch.nn as nn
 
@@ -16,21 +18,36 @@ class ScheduleRunner(Runner):
         super(ScheduleRunner, self).__init__(config)
         self.max_steps = self.all_args.max_steps
         self.async_control = AsyncControl(num_envs=self.n_rollout_threads,num_agents=self.num_agents)
+        self.transition_budget = getattr(self.all_args, "async_batch_transitions", 0)
+        self.episode_batch = AsyncEpisodeBatch(self.trainer.data_chunk_length) if self.transition_budget else None
         self.use_scania_time_horizon = (
             self.all_args.scenario_name == "scania_schedule"
             and not getattr(self.all_args, "scania_cmapss_episode_stop", False)
         )
-        self.max_rewards = -np.inf if self.buffer.transition_seconds is not None else 0
+        self.max_rewards = -np.inf if self.episode_batch is not None or self.buffer.transition_seconds is not None else 0
     
     def run(self):
         start = time.time()
         episodes = int(self.num_env_steps) // self.max_steps // self.n_rollout_threads
-        for episode in range(episodes):
+        total_transitions = 0
+        updates = 0
+        batch_rewards = []
+        first_episode = 0
+        resume_path = getattr(self.all_args, "resume_checkpoint", None)
+        latest_path = getattr(self.all_args, "latest_checkpoint", None) or resume_path
+        if resume_path is not None:
+            first_episode, total_transitions, updates, batch_rewards = async_training_checkpoint.restore(
+                resume_path, self, episodes
+            )
+            print(f"Resuming after {first_episode} completed episodes; next episode {first_episode + 1}",
+                  flush=True)
+        starting_transitions = total_transitions
+        for episode in range(first_episode, episodes):
             values, actions, action_log_probs, rnn_states, rnn_states_critic, action_env = self.warmup()
-            self.async_control.reset()
             period_rewards = np.zeros((self.n_rollout_threads, self.num_agents, 1))
+            episode_rewards = np.zeros_like(period_rewards)
             period_seconds = np.zeros((self.n_rollout_threads, self.num_agents), dtype=np.int64) if self.buffer.transition_seconds is not None else None
-            if self.use_linear_lr_decay:
+            if self.use_linear_lr_decay and not batch_rewards:
                 self.trainer.policy.lr_decay(episode, episodes)
             
             while True:
@@ -38,9 +55,16 @@ class ScheduleRunner(Runner):
                 dict_obs, rewards, dones, infos = self.envs.step(action_env)
                 # Sum up the reward
                 period_rewards += rewards
+                episode_rewards += rewards
                 if period_seconds is not None:
-                    period_seconds += np.array([info["step_length"] for info in infos])[:, None]
-                if self.use_scania_time_horizon and np.any(np.all(dones, axis=-1)):
+                    for elapsed, info in zip(period_seconds, infos):
+                        elapsed += info.get("discount_seconds", info["step_length"])
+                if self.episode_batch is not None:
+                    next_ready = any(self.async_control.cnt[e, a] + 1 >= self.max_steps
+                                     for e, obs in enumerate(dict_obs) for a in obs)
+                    if next_ready:
+                        dones = np.ones_like(dones)
+                if (self.use_scania_time_horizon or self.episode_batch is not None) and np.any(np.all(dones, axis=-1)):
                     # Close in-flight decisions at the horizon using the last
                     # available observation for trucks still driving or in repair.
                     for e in np.flatnonzero(np.all(dones, axis=-1)):
@@ -94,11 +118,33 @@ class ScheduleRunner(Runner):
                         raise RuntimeError("Scania rollout buffer filled before 168 hours; increase --max_steps")
                     break
             
-            self.buffer.update_mask(self.async_control.cnt)
-            self.compute()
-            train_infos = self.train()
+            updated = True
+            if self.episode_batch is None:
+                self.buffer.update_mask(self.async_control.cnt)
+                self.compute()
+                train_infos = self.train()
+                reward = np.mean(self.buffer.rewards) * self.episode_length
+            else:
+                counts = self.async_control.cnt
+                reward = float(episode_rewards.mean())
+                total_transitions += int(counts.sum())
+                self.episode_batch.append(self.buffer, counts, self.trainer.value_normalizer)
+                batch_rewards.append(reward)
+                updated = self.episode_batch.transitions >= self.transition_budget or episode == episodes - 1
+                if updated:
+                    self.trainer.prep_training()
+                    generate = self.episode_batch.minibatches(self.trainer.num_mini_batch)
+                    self.trainer.train_minibatches(generate)
+                    updates += 1
+                    checkpoint_score = float(np.mean(batch_rewards))
+                    print(f"PPO update {updates}: {self.episode_batch.transitions} transitions across "
+                          f"{len(batch_rewards)} episodes; total valid transitions {total_transitions}", flush=True)
+                    self.episode_batch.clear()
+                    batch_rewards.clear()
+                train_infos = {}
 
-            total_num_steps = (episode + 1) * self.max_steps * self.n_rollout_threads
+            total_num_steps = (total_transitions if self.episode_batch is not None
+                               else (episode + 1) * self.max_steps * self.n_rollout_threads)
 
             
             if episode % self.log_interval == 0:
@@ -111,24 +157,33 @@ class ScheduleRunner(Runner):
                               episodes,
                               total_num_steps,
                               self.num_env_steps,
-                              int(total_num_steps / (end - start))))
-                train_infos["average_episode_rewards"] = np.mean(self.buffer.rewards) * self.episode_length
+                              int((total_num_steps - starting_transitions) / (end - start))))
+                train_infos["average_episode_rewards"] = reward
                 if self.use_wandb:
                     wandb.log({"average_episode_rewards": train_infos["average_episode_rewards"]})
                 print("average episode rewards is {}".format(train_infos["average_episode_rewards"]))
 
             # train_infos["average_episode_rewards"] = np.mean(self.buffer.rewards) * self.episode_length
-            if (episode % self.save_interval == 0 or episode == episodes - 1) and train_infos["average_episode_rewards"] > self.max_rewards:
+            score = (checkpoint_score if updated else -np.inf) if self.episode_batch is not None else reward
+            if updated and (episode % self.save_interval == 0 or episode == episodes - 1) and score > self.max_rewards:
                 self.save()
-                self.max_rewards = train_infos["average_episode_rewards"]
+                self.max_rewards = score
                 print("Save the model at episode {} with average rewards {}".format(episode, self.max_rewards))
+            if latest_path is not None:
+                async_training_checkpoint.save(latest_path, self, episode + 1,
+                                               total_transitions, updates, batch_rewards)
                 
 
     def warmup(self):
-        if self.all_args.reset_buffer:
+        self.async_control.reset()
+        if self.episode_batch is not None:
+            self.buffer.begin_async_episode()
+        elif self.all_args.reset_buffer:
             self.buffer.reset_buffer()
             print("Reset the buffer at the beginning of the episode")
         dict_obs = self.envs.reset() # shape = [num_envs, num_agents, obs_shape]
+        if self.episode_batch is not None and any(len(obs) != self.num_agents for obs in dict_obs):
+            raise RuntimeError("All trucks must be ready at Scania episode reset")
         # Store the obs for all agents 1 step to update the share_obs
         self.obs_buf = np.zeros((self.n_rollout_threads, self.num_agents, len(dict_obs[0][0])))
 

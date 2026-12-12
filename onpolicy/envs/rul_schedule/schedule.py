@@ -17,8 +17,10 @@ class async_scheduling(object):
         self.factory_num = 50
         self.use_rul_agent = args.use_rul_agent
         self.rul_threshold = args.rul_threshold
+        self.unload_reward_coefficient = getattr(args, "unload_reward_coefficient", 0.5)
         self.rul_state = args.rul_state
         self.legacy_cmapss = getattr(args, "cmapss_legacy_env", False)
+        self.use_cmapss_observation = self.legacy_cmapss or getattr(args, "scania_cmapss_observation", False)
         if self.use_rul_agent:
             print("RUL threshold: ", self.rul_threshold)
         else:
@@ -131,7 +133,7 @@ class async_scheduling(object):
         for tmp_factory in self.factory.values():
             # Get the storage of material and product
             if tmp_factory.material_num is None:
-                material_storage = [0] if self.legacy_cmapss else []
+                material_storage = [0] if self.use_cmapss_observation else []
             else:
                 material_storage = list(tmp_factory.material_num.values())
             product_storage = tmp_factory.product_num
@@ -145,9 +147,10 @@ class async_scheduling(object):
         for tmp_truck in operable_trucks:
             position = int(tmp_truck.position[7:])
             product = tmp_truck.get_truck_product()
-            if self.legacy_cmapss:
+            if self.use_cmapss_observation:
                 prefix = tmp_truck.position + "_to_"
-                distance = [value for route, value in tmp_truck.map_distance.items() if route.startswith(prefix)]
+                distance = [value for route, value in tmp_truck.map_distance.items()
+                            if route.startswith(prefix) and route != prefix + tmp_truck.position]
                 cargo_state = [position, tmp_truck.weight, product]
             else:
                 distance = [tmp_truck.map_distance[f"{tmp_truck.position}_to_Factory{i}"]
@@ -209,7 +212,7 @@ class async_scheduling(object):
         psq = 0.1 * np.log((1+sq)/(1-sq))
 
         # Short-term reward. Arrive right factory
-        rew_short = 0.5 * agent.last_transport
+        rew_short = self.unload_reward_coefficient * agent.last_transport
         # Reset the short_term reward
         agent.last_transport = 0
         agent.total_product = tmp_final_product

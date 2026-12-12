@@ -14,18 +14,34 @@ class async_scheduling(BaseSchedule):
 
     def __init__(self, args):
         self.position_only = getattr(args, "scania_position_only", False)
-        if getattr(args, "scania_cmapss_episode_stop", False):
+        self.discount_exclude_downtime = getattr(args, "scania_discount_exclude_downtime", False)
+        episode_hours = getattr(args, "scania_episode_hours", None)
+        if episode_hours is not None:
+            self.episode_tick_limit = episode_hours * 3600
+        elif getattr(args, "scania_cmapss_episode_stop", False):
             self.episode_tick_limit = BaseSchedule.episode_tick_limit
         manifest = json.loads((RUL_DIR / "manifest.json").read_text())
         if manifest["ticks_per_time_step"] != TICKS_PER_TIME_STEP:
             raise ValueError("Scania RUL playback does not match the simulation clock")
         self.vehicle_count = manifest["vehicle_count"]
+        self.rul_step_seconds = getattr(args, "scania_rul_step_seconds", None) or TICKS_PER_TIME_STEP
         self.initial_rul = getattr(args, "scania_warmup_rul", 200.0)
         self.random_empty_dispatch = getattr(args, "scania_random_empty_dispatch", False)
         if self.vehicle_count < 1:
             raise ValueError("Scania playback requires at least one test vehicle")
         self.apply_recovery_reward_override = not args.use_rul_agent
         super().__init__(args)
+
+    def step(self, action_dict):
+        if not self.discount_exclude_downtime:
+            return super().step(action_dict)
+        downtime_before = [truck.downtime_seconds for truck in self.truck_agents]
+        obs, rewards, done, info = super().step(action_dict)
+        info["discount_seconds"] = [
+            info["step_length"] - (truck.downtime_seconds - before)
+            for truck, before in zip(self.truck_agents, downtime_before)
+        ]
+        return obs, rewards, done, info
 
     def _get_obs(self):
         if not self.position_only:
@@ -42,7 +58,7 @@ class async_scheduling(BaseSchedule):
 
     def _make_truck(self, truck_id, map_data):
         return Truck(truck_id, map_data, RUL_DIR, self.vehicle_count, self.initial_rul,
-                     random_empty_dispatch=self.random_empty_dispatch)
+                     random_empty_dispatch=self.random_empty_dispatch, rul_step_seconds=self.rul_step_seconds)
 
     def _get_reward(self):
         if self.use_rul_agent:

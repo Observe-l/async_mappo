@@ -37,6 +37,7 @@ class R_MAPPO():
         self._use_clipped_value_loss = args.use_clipped_value_loss
         self._use_huber_loss = args.use_huber_loss
         self._use_valuenorm = args.use_valuenorm
+        self._valid_value_targets = bool(getattr(args, "async_batch_transitions", 0))
         self._use_value_active_masks = args.use_value_active_masks
         self._use_policy_active_masks = args.use_policy_active_masks
         self._use_policy_vhead = args.use_policy_vhead
@@ -54,7 +55,8 @@ class R_MAPPO():
         value_pred_clipped = value_preds_batch + (values - value_preds_batch).clamp(-self.clip_param, self.clip_param)
         
         if self._use_valuenorm:
-            value_normalizer.update(return_batch)
+            targets = return_batch[active_masks_batch[:, 0].bool()] if self._valid_value_targets else return_batch
+            value_normalizer.update(targets)
             error_clipped = value_normalizer.normalize(return_batch) - value_pred_clipped
             error_original = value_normalizer.normalize(return_batch) - values
         else:
@@ -157,23 +159,26 @@ class R_MAPPO():
         std_advantages = np.nanstd(advantages_copy)
         advantages = (advantages - mean_advantages) / (std_advantages + 1e-5)
 
-        train_info = {}
+        if self._use_recurrent_policy:
+            generator = buffer.recurrent_generator
+        elif self._use_naive_recurrent:
+            generator = buffer.naive_recurrent_generator
+        else:
+            generator = buffer.feed_forward_generator
 
-        train_info['value_loss'] = 0
-        train_info['policy_loss'] = 0
-        train_info['dist_entropy'] = 0
-        train_info['actor_grad_norm'] = 0
-        train_info['critic_grad_norm'] = 0
-        train_info['ratio'] = 0
-
-        for _ in range(self.ppo_epoch):
+        def generate():
             if self._use_recurrent_policy:
-                data_generator = buffer.recurrent_generator(advantages, self.num_mini_batch, self.data_chunk_length)
-            elif self._use_naive_recurrent:
-                data_generator = buffer.naive_recurrent_generator(advantages, self.num_mini_batch)
-            else:
-                data_generator = buffer.feed_forward_generator(advantages, self.num_mini_batch)
+                return generator(advantages, self.num_mini_batch, self.data_chunk_length)
+            return generator(advantages, self.num_mini_batch)
 
+        return self.train_minibatches(generate, turn_on)
+
+    def train_minibatches(self, generate, turn_on=True):
+        train_info = dict(value_loss=0, policy_loss=0, dist_entropy=0,
+                          actor_grad_norm=0, critic_grad_norm=0, ratio=0)
+        num_updates = 0
+        for _ in range(self.ppo_epoch):
+            data_generator = generate()
             for sample in data_generator:
 
                 value_loss, critic_grad_norm, policy_loss, dist_entropy, actor_grad_norm, ratio \
@@ -185,8 +190,7 @@ class R_MAPPO():
                 train_info['actor_grad_norm'] += actor_grad_norm
                 train_info['critic_grad_norm'] += critic_grad_norm
                 train_info['ratio'] += ratio.mean().item()
-
-        num_updates = self.ppo_epoch * self.num_mini_batch
+                num_updates += 1
 
         for k in train_info.keys():
             train_info[k] /= num_updates

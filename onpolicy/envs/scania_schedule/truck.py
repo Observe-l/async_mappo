@@ -10,10 +10,11 @@ from .trajectories import TICKS_PER_TIME_STEP
 
 class Truck(ScheduleTruck):
     def __init__(self, truck_id, map_data, trajectories, vehicle_count, initial_rul,
-                 random_empty_dispatch=False):
+                 random_empty_dispatch=False, rul_step_seconds=TICKS_PER_TIME_STEP):
         self.trajectories = trajectories
         self.vehicle_count = vehicle_count
         self.initial_rul = initial_rul
+        self.rul_step_seconds = rul_step_seconds
         super().__init__(truck_id=truck_id, map_data=map_data,
                          random_empty_dispatch=random_empty_dispatch)
 
@@ -25,8 +26,8 @@ class Truck(ScheduleTruck):
             time = vehicle["time_step"]
             repair_time = vehicle["repair_time"].item()
         # Convert absolute offsets once to avoid accumulating floating-point error.
-        self.readout_ticks = np.rint((time - time[0]) * TICKS_PER_TIME_STEP).astype(np.int64)
-        self.repair_tick = round((repair_time - time[0]) * TICKS_PER_TIME_STEP)
+        self.readout_ticks = np.rint((time - time[0]) * self.rul_step_seconds).astype(np.int64)
+        self.repair_tick = round((repair_time - time[0]) * self.rul_step_seconds)
         self.eng_len = len(time)
         self.rul = self.initial_rul
 

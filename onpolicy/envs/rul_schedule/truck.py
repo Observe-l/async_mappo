@@ -26,6 +26,7 @@ class Truck(object):
 
 
     def reset(self, weight:float = 0.0, state:str = 'waiting', product:str = 'A') -> None:
+        self.downtime_seconds = 0
         self.weight = weight
         self.state = state
         self.product = product
@@ -152,10 +153,12 @@ class Truck(object):
             self._advance_engine()
         # Repair the truck
         elif self.state == 'repair':
+            self.downtime_seconds += 1
             self.recover_time += 1
             if self.recover_time >= self.broken_time:
                 self.recover()
         elif self.state == 'maintain':
+            self.downtime_seconds += 1
             self.recover_time += 1
             if self.recover_time >= self.maintain_time:
                 self.recover()
