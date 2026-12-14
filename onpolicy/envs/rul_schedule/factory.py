@@ -39,12 +39,14 @@ class Producer(object):
         self.load_time = load_time
         self.final_product = ['A', 'B', 'C', 'D', 'E']
     
-    def produce_step(self) -> None:
+    def produce_step(self, held_trucks=()) -> None:
         # Produce all products
         for f in self.factory.values():
             f.produce()
         
         for t in self.truck:
+            if t in held_trucks:
+                continue
             # Update the status of the truck
             t.truck_step()
             # Unload the goods from the truck

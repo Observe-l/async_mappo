@@ -13,8 +13,7 @@ class AsyncEpisodeBatch:
         self.chunks = []
         self.transitions = 0
 
-    def append(self, buffer, counts, value_normalizer):
-        length = self.chunk_length
+    def append(self, buffer, counts, value_normalizer, acted=None, actor_batch=None):
         for (env, agent), count in np.ndenumerate(counts):
             if count == 0:
                 continue
@@ -40,19 +39,29 @@ class AsyncEpisodeBatch:
                 buffer.actions[trace], values, returns, buffer.masks[trace],
                 np.ones_like(rewards), buffer.action_log_probs[trace], advantages,
             )
-            for start in range(0, count, length):
-                chunk = []
-                for field in fields:
-                    segment = field[start:start + length]
-                    padded = np.zeros((length, *segment.shape[1:]), dtype=segment.dtype)
-                    padded[:len(segment)] = segment
-                    chunk.append(padded)
-                self.chunks.append((
-                    *chunk,
-                    buffer.rnn_states[start, env, agent].copy(),
-                    buffer.rnn_states_critic[start, env, agent].copy(),
-                ))
-            self.transitions += int(count)
+            self._append_trace(fields, buffer.rnn_states[trace], buffer.rnn_states_critic[trace])
+            if actor_batch is not None:
+                selected = np.flatnonzero(acted[trace])
+                if selected.size:
+                    actor_fields = list(fields)
+                    # Only the actor consumes these chunks. The critic uses the full clock.
+                    actor_fields[0] = np.zeros((count, 1), dtype=np.float32)
+                    actor_batch._append_trace([field[selected] for field in actor_fields],
+                                              buffer.rnn_states[trace][selected],
+                                              buffer.rnn_states_critic[trace][selected])
+
+    def _append_trace(self, fields, actor_states, critic_states):
+        count = len(actor_states)
+        length = self.chunk_length
+        for start in range(0, count, length):
+            chunk = []
+            for field in fields:
+                segment = field[start:start + length]
+                padded = np.zeros((length, *segment.shape[1:]), dtype=segment.dtype)
+                padded[:len(segment)] = segment
+                chunk.append(padded)
+            self.chunks.append((*chunk, actor_states[start].copy(), critic_states[start].copy()))
+        self.transitions += count
 
     def minibatches(self, num_mini_batch):
         if len(self.chunks) < num_mini_batch:

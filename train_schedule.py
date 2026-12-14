@@ -109,6 +109,8 @@ def parse_args(args, parser):
     parser.add_argument('--asynch', default=True, action='store_true', help="asynchronized execution")
 
     parser.add_argument('--reset_buffer', default = False, action='store_true', help="Use RUL in state")
+    parser.add_argument('--schedule_baseline', choices=('async', 'ippo', 'sync'), default='async')
+    parser.add_argument('--dispatch_interval_seconds', type=int, default=120)
     parser.add_argument('--async_batch_transitions', type=int, default=0,
                         help="Collect complete Scania episodes up to this PPO transition budget")
     parser.add_argument('--latest_checkpoint', type=Path,
@@ -131,6 +133,12 @@ def parse_args(args, parser):
                         help="Use the C-MAPSS decision cap and simulation horizon for Scania episodes")
     parser.add_argument('--scania_episode_hours', type=int,
                         help="Override the Scania simulation-hour limit")
+    parser.add_argument('--scania_broken_hours', type=int, default=48)
+    parser.add_argument('--scania_maintenance_hours', type=int, default=6)
+    parser.add_argument('--scania_od_measurements', type=Path,
+                        help="Complete SUMO route CSV overriding the Scania travel times")
+    parser.add_argument('--network_seed', type=int,
+                        help="Seed PyTorch independently of the environment seed")
     parser.add_argument('--scania_position_only', action='store_true',
                         help="Use only the current factory ID as each Scania truck's observation")
     parser.add_argument('--scania_cmapss_observation', action='store_true',
@@ -153,6 +161,17 @@ def parse_args(args, parser):
     all_args = parser.parse_known_args(args)[0]
     if not np.isfinite(all_args.unload_reward_coefficient) or all_args.unload_reward_coefficient < 0:
         parser.error("--unload_reward_coefficient must be finite and nonnegative")
+    if all_args.schedule_baseline != 'async' and (
+            all_args.scenario_name != 'scania_schedule' or not all_args.async_batch_transitions
+            or all_args.algorithm_name != 'mappo' or all_args.use_single_network
+            or all_args.dispatch_interval_seconds <= 0 or all_args.use_policy_vhead):
+        parser.error("Scania baselines require recurrent batched MAPPO and a positive dispatch interval")
+    if all_args.schedule_baseline == 'ippo':
+        all_args.use_centralized_V = False
+    if all_args.schedule_baseline == 'sync' and (
+            not all_args.scania_episode_hours or not all_args.simulation_time_discount
+            or all_args.scania_discount_exclude_downtime or not all_args.use_centralized_V):
+        parser.error("Synchronous MAPPO requires a fixed episode horizon, centralized critic and full time discount")
     if all_args.latest_checkpoint or all_args.resume_checkpoint:
         if not all_args.async_batch_transitions or all_args.use_single_network or all_args.algorithm_name != "mappo":
             parser.error("Training checkpoints require the shared asynchronous MAPPO batch mode")
@@ -191,6 +210,10 @@ def parse_args(args, parser):
     if all_args.scania_rul_step_seconds is not None and (
             all_args.scenario_name != "scania_schedule" or all_args.scania_rul_step_seconds <= 0):
         parser.error("--scania_rul_step_seconds requires scania_schedule and a positive integer")
+    if min(all_args.scania_broken_hours, all_args.scania_maintenance_hours) <= 0:
+        parser.error("Scania downtime must be positive")
+    if all_args.scania_od_measurements is not None and all_args.scenario_name != "scania_schedule":
+        parser.error("--scania_od_measurements requires scania_schedule")
     return all_args
 
 
@@ -252,8 +275,9 @@ def main(args):
         str(all_args.env_name) + "-" + str(all_args.experiment_name) + "@" + str(all_args.user_name))
 
     # seed
-    torch.manual_seed(all_args.seed)
-    torch.cuda.manual_seed_all(all_args.seed)
+    network_seed = all_args.seed if all_args.network_seed is None else all_args.network_seed
+    torch.manual_seed(network_seed)
+    torch.cuda.manual_seed_all(network_seed)
     np.random.seed(all_args.seed)
     if all_args.scenario_name == "scania_schedule" or all_args.cmapss_legacy_env:
         random.seed(all_args.seed)
@@ -273,7 +297,11 @@ def main(args):
     }
 
     # run experiments
-    if all_args.share_policy:
+    if all_args.schedule_baseline == 'ippo':
+        from onpolicy.runner.shared.independent_schedule_runner import IndependentScheduleRunner as Runner
+    elif all_args.schedule_baseline == 'sync':
+        from onpolicy.runner.shared.synchronous_schedule_runner import SynchronousScheduleRunner as Runner
+    elif all_args.share_policy:
         from onpolicy.runner.shared.schedule_runner import ScheduleRunner as Runner
         print("share policy")
     else:

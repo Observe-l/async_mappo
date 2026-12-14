@@ -161,13 +161,13 @@ class async_scheduling(object):
             observation[agent_id] = np.concatenate([rul, queue_obs, distance, cargo_state])
         return observation
     
-    def _get_reward(self):
+    def _get_reward(self, eligible=None):
         '''Get the reward of given agents'''
         rew = np.zeros((self.truck_num,1))
 
         for tmp_truck in self.truck_agents:
             agent_id = int(tmp_truck.id.split('_')[1])
-            if tmp_truck.operable_flag:
+            if tmp_truck.operable_flag and (eligible is None or tmp_truck in eligible):
                 rew[agent_id, 0] = self._single_reward(tmp_truck)
                 if self.apply_recovery_reward_override:
                     if tmp_truck.recover_flag == 1:
@@ -230,9 +230,12 @@ class async_scheduling(object):
         return Truck(truck_id=truck_id, map_data=map_data, random_empty_dispatch=self.legacy_cmapss,
                      rul_trajectories=load_trajectories(self.legacy_cmapss))
 
+    def _load_map_data(self):
+        return np.load(Path(__file__).with_name("50f.npy"), allow_pickle=True).item()
+
     def init_env(self):
         '''Generate trucks and factories'''
-        map_data = np.load("onpolicy/envs/rul_schedule/50f.npy",allow_pickle=True).item()
+        map_data = self._load_map_data()
         if self.legacy_cmapss:
             for key in ("time", "distance"):
                 map_data[key] = {

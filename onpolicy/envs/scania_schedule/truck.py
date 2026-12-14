@@ -10,13 +10,15 @@ from .trajectories import TICKS_PER_TIME_STEP
 
 class Truck(ScheduleTruck):
     def __init__(self, truck_id, map_data, trajectories, vehicle_count, initial_rul,
-                 random_empty_dispatch=False, rul_step_seconds=TICKS_PER_TIME_STEP):
+                 random_empty_dispatch=False, rul_step_seconds=TICKS_PER_TIME_STEP,
+                 maintain_time=6 * 3600, broken_time=48 * 3600):
         self.trajectories = trajectories
         self.vehicle_count = vehicle_count
         self.initial_rul = initial_rul
         self.rul_step_seconds = rul_step_seconds
         super().__init__(truck_id=truck_id, map_data=map_data,
-                         random_empty_dispatch=random_empty_dispatch)
+                         random_empty_dispatch=random_empty_dispatch,
+                         maintain_time=maintain_time, broken_time=broken_time)
 
     def _reset_engine(self):
         self.eng_id = random.randint(1, self.vehicle_count)

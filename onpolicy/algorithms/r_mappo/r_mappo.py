@@ -82,7 +82,7 @@ class R_MAPPO():
 
         return value_loss
 
-    def ppo_update(self, sample, turn_on=True):
+    def ppo_update(self, sample, turn_on=True, critic_sample=None):
 
         share_obs_batch, obs_batch, rnn_states_batch, rnn_states_critic_batch, actions_batch, \
         value_preds_batch, return_batch, masks_batch, active_masks_batch, old_action_log_probs_batch, \
@@ -94,15 +94,21 @@ class R_MAPPO():
         return_batch = check(return_batch).to(**self.tpdv)
         active_masks_batch = check(active_masks_batch).to(**self.tpdv)
 
-        # Reshape to do in a single forward pass for all steps
-        values, action_log_probs, dist_entropy, policy_values = self.policy.evaluate_actions(share_obs_batch["global_obs"],
-                                                                              obs_batch["global_obs"], 
-                                                                              rnn_states_batch, 
-                                                                              rnn_states_critic_batch, 
-                                                                              actions_batch, 
-                                                                              masks_batch, 
-                                                                              available_actions_batch,
-                                                                              active_masks_batch)
+        if critic_sample is None:
+            # Reshape to do in a single forward pass for all steps
+            values, action_log_probs, dist_entropy, policy_values = self.policy.evaluate_actions(share_obs_batch["global_obs"],
+                                                                                  obs_batch["global_obs"],
+                                                                                  rnn_states_batch,
+                                                                                  rnn_states_critic_batch,
+                                                                                  actions_batch,
+                                                                                  masks_batch,
+                                                                                  available_actions_batch,
+                                                                                  active_masks_batch)
+        else:
+            action_log_probs, dist_entropy, policy_values = self.policy.actor.evaluate_actions(
+                obs_batch["global_obs"], rnn_states_batch, actions_batch,
+                masks_batch, available_actions_batch, active_masks_batch
+            )
         # actor update
         ratio = torch.exp(action_log_probs - old_action_log_probs_batch)
 
@@ -131,6 +137,13 @@ class R_MAPPO():
             actor_grad_norm = get_gard_norm(self.policy.actor.parameters())
 
         self.policy.actor_optimizer.step()
+
+        if critic_sample is not None:
+            share, _, _, critic_rnn, _, critic_values, critic_returns, critic_masks, critic_valid, *_ = critic_sample
+            values = self.policy.get_values(share["global_obs"], critic_rnn, critic_masks)
+            value_preds_batch = check(critic_values).to(**self.tpdv)
+            return_batch = check(critic_returns).to(**self.tpdv)
+            active_masks_batch = check(critic_valid).to(**self.tpdv)
 
         # critic update
         value_loss = self.cal_value_loss(self.value_normalizer, values, value_preds_batch, return_batch, active_masks_batch)
@@ -173,16 +186,17 @@ class R_MAPPO():
 
         return self.train_minibatches(generate, turn_on)
 
-    def train_minibatches(self, generate, turn_on=True):
+    def train_minibatches(self, generate, turn_on=True, generate_critic=None):
         train_info = dict(value_loss=0, policy_loss=0, dist_entropy=0,
                           actor_grad_norm=0, critic_grad_norm=0, ratio=0)
         num_updates = 0
         for _ in range(self.ppo_epoch):
             data_generator = generate()
+            critic_data = iter(generate_critic()) if generate_critic is not None else None
             for sample in data_generator:
 
                 value_loss, critic_grad_norm, policy_loss, dist_entropy, actor_grad_norm, ratio \
-                    = self.ppo_update(sample, turn_on)
+                    = self.ppo_update(sample, turn_on, next(critic_data) if critic_data is not None else None)
 
                 train_info['value_loss'] += value_loss.item()
                 train_info['policy_loss'] += policy_loss.item()

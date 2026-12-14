@@ -24,8 +24,37 @@ def _normalizers(trainer):
     }
 
 
+def _learner_state(trainer):
+    policy = trainer.policy
+    return {
+        "actor": policy.actor.state_dict(), "critic": policy.critic.state_dict(),
+        "actor_optimizer": policy.actor_optimizer.state_dict(),
+        "critic_optimizer": policy.critic_optimizer.state_dict(),
+        "normalizers": {
+            name: {field: getattr(normalizer, field).detach().cpu() for field in _NORMALIZER_FIELDS}
+            for name, normalizer in _normalizers(trainer).items()
+        },
+    }
+
+
+def _restore_learner(trainer, state):
+    policy = trainer.policy
+    for name in ("actor", "critic", "actor_optimizer", "critic_optimizer"):
+        getattr(policy, name).load_state_dict(state[name])
+    for name, normalizer in _normalizers(trainer).items():
+        for field, value in state["normalizers"][name].items():
+            getattr(normalizer, field).copy_(value)
+
+
+def _extra_batches(runner):
+    if hasattr(runner, "independent_batches"):
+        return runner.independent_batches
+    if hasattr(runner, "critic_batch"):
+        return [runner.critic_batch]
+    return []
+
+
 def save(path, runner, next_episode, total_transitions, updates, batch_rewards):
-    policy = runner.trainer.policy
     state = {
         "version": 1, "config": _config(runner.all_args),
         "num_env_steps": runner.num_env_steps,
@@ -33,13 +62,9 @@ def save(path, runner, next_episode, total_transitions, updates, batch_rewards):
         "updates": updates, "max_rewards": runner.max_rewards,
         "batch_rewards": batch_rewards, "chunks": runner.episode_batch.chunks,
         "batch_transitions": runner.episode_batch.transitions,
-        "actor": policy.actor.state_dict(), "critic": policy.critic.state_dict(),
-        "actor_optimizer": policy.actor_optimizer.state_dict(),
-        "critic_optimizer": policy.critic_optimizer.state_dict(),
-        "normalizers": {
-            name: {field: getattr(normalizer, field).detach().cpu() for field in _NORMALIZER_FIELDS}
-            for name, normalizer in _normalizers(runner.trainer).items()
-        },
+        **_learner_state(runner.trainer),
+        "extra_learners": [_learner_state(t) for t in getattr(runner, "learners", [])[1:]],
+        "extra_batches": [(batch.chunks, batch.transitions) for batch in _extra_batches(runner)],
         "python_rng": random.getstate(), "numpy_rng": np.random.get_state(),
         "torch_rng": torch.random.get_rng_state(),
         "cuda_rng": torch.cuda.get_rng_state_all() if runner.device.type == "cuda" else [],
@@ -63,6 +88,8 @@ def restore(path, runner, episodes):
     # The full state contains Python and NumPy objects. Load only trusted files.
     state = torch.load(path, map_location="cpu", weights_only=False)
     state["config"].setdefault("unload_reward_coefficient", 0.5)
+    state["config"].setdefault("schedule_baseline", "async")
+    state["config"].setdefault("dispatch_interval_seconds", 120)
     if state["version"] != 1 or state["config"] != _config(runner.all_args):
         raise ValueError(f"Checkpoint does not match this training configuration: {path}")
     if state["next_episode"] > episodes:
@@ -70,14 +97,11 @@ def restore(path, runner, episodes):
     if runner.use_linear_lr_decay and state["num_env_steps"] != runner.num_env_steps:
         raise ValueError("Changing the episode budget would change the resumed learning-rate schedule")
 
-    policy = runner.trainer.policy
-    policy.actor.load_state_dict(state["actor"])
-    policy.critic.load_state_dict(state["critic"])
-    policy.actor_optimizer.load_state_dict(state["actor_optimizer"])
-    policy.critic_optimizer.load_state_dict(state["critic_optimizer"])
-    for name, normalizer in _normalizers(runner.trainer).items():
-        for field, value in state["normalizers"][name].items():
-            getattr(normalizer, field).copy_(value)
+    _restore_learner(runner.trainer, state)
+    for trainer, saved in zip(getattr(runner, "learners", [])[1:], state.get("extra_learners", []), strict=True):
+        _restore_learner(trainer, saved)
+    for batch, (chunks, count) in zip(_extra_batches(runner), state.get("extra_batches", []), strict=True):
+        batch.chunks, batch.transitions = chunks, count
 
     runner.max_rewards = state["max_rewards"]
     runner.episode_batch.chunks = state["chunks"]
