@@ -21,6 +21,19 @@ Accepted maintenance durations are 3, 6 and 12 hours. Defaults are 48 hours,
 and validate the five commands before starting. The full 3 × 3 factorial at one
 density and threshold comprises 36 configurations and 180 training jobs.
 
+To let the policy choose when to perform maintenance, pass
+`--learn-maintenance` in place of `--threshold`:
+
+```bash
+python scripts/tools/launch_scania_robustness.py event-driven-async-mappo \
+  --broken-hours 48 --maintenance-hours 6 --traffic-density 2 --learn-maintenance
+```
+
+The observation still includes predicted RUL. The action space has 51 choices:
+the 50 factory destinations and maintenance (action index 50). The mode uses
+the environment's existing learned-maintenance rewards and stores results under
+a separate `learned_maintenance` configuration.
+
 The Async-MAPPO baseline uses step discount with gamma 0.99. Event-Driven
 Async-MAPPO, IPPO and MAPPO retain the comparison runs' time discount with gamma
 0.9999. Synchronous MAPPO uses a 120-second dispatch interval.
@@ -37,3 +50,11 @@ Find logs, checkpoints and the batch manifest under
 `results/scania_robustness_800ep/<configuration>/<algorithm>/<host>_<timestamp>/`.
 Each seed has its own folder with `training.log`, `command.txt`, `train.pid`,
 `exit_code` after exit, and a resumable `latest.pt` after the first episode.
+
+To recover interrupted seeds, rerun the same launch command on the same
+computer. The launcher selects the latest matching batch for that host and
+skips seeds that are still running or exited successfully. Interrupted seeds
+continue from `latest.pt` when present, or start at episode 0 if they never
+saved a checkpoint. Logs and command history are appended in the original seed
+folder. Use `--dry-run` to preview which jobs would be submitted or
+`--batch-dir PATH` to select an older matching batch.

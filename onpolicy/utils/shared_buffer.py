@@ -1,6 +1,7 @@
 import torch
 import numpy as np
 from collections import defaultdict
+from collections.abc import Mapping
 
 from onpolicy.utils.util import check,get_shape_from_obs_space, get_shape_from_act_space
 
@@ -31,7 +32,7 @@ class SharedReplayBuffer(object):
         share_obs_shape = get_shape_from_obs_space(share_obs_space)
 
         # for mixed observation
-        if 'dict' in obs_shape.__class__.__name__:
+        if isinstance(obs_shape, Mapping):
             self._mixed_obs = True
             
             self.obs = {}
