@@ -38,12 +38,18 @@ The Async-MAPPO baseline uses step discount with gamma 0.99. Event-Driven
 Async-MAPPO, IPPO and MAPPO retain the comparison runs' time discount with gamma
 0.9999. Synchronous MAPPO uses a 120-second dispatch interval.
 
-Density 2 uses the original `onpolicy/envs/rul_schedule/50f.npy`. For additional
-densities, either place a complete route table at
-`models/scania_traffic/density_<level>.csv` or pass its path with `--od-csv`.
-The table must contain one measured, positive driving time for each of the
+The launcher selects the table automatically from `--traffic-density`. Density
+2 uses the original `onpolicy/envs/rul_schedule/50f.npy`. Densities 4, 6, 8
+and 12 use `onpolicy/envs/scania_schedule/traffic/density_<level>.csv`.
+Include those files when syncing the repository to another computer.
+Density 12 includes 2,442 measured routes and eight estimates equal to the
+corresponding times from `50f.npy` multiplied by 3.91.
+To supply another complete route table, pass its path with `--od-csv` or
+place it at `models/scania_traffic/density_<level>.csv` for a density without
+a bundled table.
+The table must contain one positive driving time for each of the
 2,450 cross-factory routes. It uses the SUMO export columns `od`,
-`driving_time_s`, and `status`. Route distances and same-factory entries come
+`driving_time_s`, and `status` (`measured` or `estimated`). Route distances and same-factory entries come
 from the original map.
 
 Find logs, checkpoints and the batch manifest under

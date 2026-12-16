@@ -105,8 +105,8 @@ class async_scheduling(BaseSchedule):
         with path.open(newline="") as source:
             for row in csv.DictReader(source):
                 route = row["od"]
-                if route in times or route not in expected or row["status"] != "measured":
-                    raise ValueError(f"{path}: invalid, duplicate or unmeasured route {route}")
+                if route in times or route not in expected or row["status"] not in {"measured", "estimated"}:
+                    raise ValueError(f"{path}: invalid, duplicate or missing route {route}")
                 seconds = float(row["driving_time_s"])
                 if not np.isfinite(seconds) or seconds <= 0:
                     raise ValueError(f"{path}: invalid driving time for {route}")

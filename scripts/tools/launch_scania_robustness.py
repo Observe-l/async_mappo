@@ -19,6 +19,7 @@ ENVIRONMENT_SEED = 42
 EPISODES = 800
 MAX_STEPS = 800
 BASE_MAP = ROOT / "onpolicy/envs/rul_schedule/50f.npy"
+TRAFFIC_TABLES = ROOT / "onpolicy/envs/scania_schedule/traffic"
 ALGORITHMS = {
     "ippo": ("ippo", "--simulation_time_discount", "0.9999"),
     "mappo": ("sync", "--simulation_time_discount", "0.9999"),
@@ -65,7 +66,11 @@ def main():
         parser.error("Density 2 uses the original 50f.npy")
     od_csv = args.od_csv
     if args.traffic_density != 2:
-        od_csv = (od_csv or ROOT / "models/scania_traffic" / f"density_{args.traffic_density}.csv").resolve()
+        filename = f"density_{args.traffic_density}.csv"
+        packaged = TRAFFIC_TABLES / filename
+        if od_csv is None:
+            od_csv = packaged if packaged.is_file() else ROOT / "models/scania_traffic" / filename
+        od_csv = od_csv.resolve()
         if not od_csv.is_file():
             parser.error(f"Missing density {args.traffic_density} route table at {od_csv}")
 
@@ -121,9 +126,6 @@ def main():
         common.extend(("--rul_threshold", str(threshold)))
     if baseline == "sync":
         common.extend(("--dispatch_interval_seconds", "120"))
-    if od_csv is not None:
-        common.extend(("--scania_od_measurements", str(od_csv)))
-
     manifest_file = batch / "manifest.json"
     route_file = od_csv or BASE_MAP
     manifest = {
@@ -143,6 +145,12 @@ def main():
         for key, value in manifest.items():
             if key != "route_file" and saved.get(key) != value:
                 parser.error(f"{batch}: existing batch differs in {key}")
+        if od_csv is not None and args.od_csv is None:
+            previous = Path(saved["route_file"])
+            if previous.is_file() and hashlib.sha256(previous.read_bytes()).hexdigest() == manifest["route_sha256"]:
+                od_csv = previous
+    if od_csv is not None:
+        common.extend(("--scania_od_measurements", str(od_csv)))
     processes = subprocess.check_output(["ps", "-eo", "pgid=,stat=,args="], text=True).splitlines()
     jobs = {}
     for seed in NETWORK_SEEDS:

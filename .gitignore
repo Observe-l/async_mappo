@@ -6,6 +6,7 @@ build
 win_rate
 *.so
 *.csv
+!onpolicy/envs/scania_schedule/traffic/density_*.csv
 RODE
 *.egg-info
 wandb
