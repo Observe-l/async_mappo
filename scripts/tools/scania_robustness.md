@@ -64,3 +64,8 @@ continue from `latest.pt` when present, or start at episode 0 if they never
 saved a checkpoint. Logs and command history are appended in the original seed
 folder. Use `--dry-run` to preview which jobs would be submitted or
 `--batch-dir PATH` to select an older matching batch.
+
+The launcher disables per-truck episode debug CSVs for new and resumed
+training. To remove existing `debug` folders from seeds with `exit_code` set
+to 0, run `python scripts/tools/clean_scania_robustness.py`. Add `--dry-run`
+to preview the cleanup.

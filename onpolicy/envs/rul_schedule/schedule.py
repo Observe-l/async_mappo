@@ -14,6 +14,7 @@ class async_scheduling(object):
 
     def __init__(self, args):
         self.truck_num = args.num_agents
+        self.record_episode_debug = not getattr(args, "no_episode_debug", False)
         self.factory_num = 50
         self.use_rul_agent = args.use_rul_agent
         self.rul_threshold = args.rul_threshold
@@ -272,8 +273,6 @@ class async_scheduling(object):
         # Create folder
         folder_path = self.path + '/{}/'.format(self.episode_num)
         Path(folder_path).mkdir(parents=True, exist_ok=True)
-        self.debug_files_path = folder_path + 'debug/'
-        Path(self.debug_files_path).mkdir(parents=True, exist_ok=True)
         # Create file
         self.action_file = folder_path + 'action.csv'
         self.product_file = folder_path + 'product.csv'
@@ -296,12 +295,15 @@ class async_scheduling(object):
                 result_list += agent_list
             f_csv.writerow(result_list)
         
-        for truck_agent in self.truck_agents:
-            debug_file = self.debug_files_path + f'{truck_agent.id}.csv'
-            with open(debug_file, 'w') as f:
-                f_csv = writer(f)
-                result_list = ['time', 'position', 'weight', 'product','destination','driving_distance','total_distance','rul']
-                f_csv.writerow(result_list)
+        if self.record_episode_debug:
+            self.debug_files_path = folder_path + 'debug/'
+            Path(self.debug_files_path).mkdir(parents=True, exist_ok=True)
+            for truck_agent in self.truck_agents:
+                debug_file = self.debug_files_path + f'{truck_agent.id}.csv'
+                with open(debug_file, 'w') as f:
+                    f_csv = writer(f)
+                    result_list = ['time', 'position', 'weight', 'product','destination','driving_distance','total_distance','rul']
+                    f_csv.writerow(result_list)
 
         # Create active truck file
         with open(self.distance_file,'w') as f:
@@ -388,6 +390,8 @@ class async_scheduling(object):
 
     def record_debug(self, time, action_dict):
         '''Record the debug information'''
+        if not self.record_episode_debug:
+            return
         current_time = round(time/3600,3)
         for agent_id, action in action_dict.items():
             tmp_agent = self.truck_agents[int(agent_id)]

@@ -13,7 +13,8 @@ _NORMALIZER_FIELDS = ("running_mean", "running_mean_sq", "debiasing_term")
 
 
 def _config(args):
-    ignored = {"latest_checkpoint", "resume_checkpoint", "num_env_steps", "log_interval", "save_interval"}
+    ignored = {"latest_checkpoint", "resume_checkpoint", "num_env_steps", "log_interval",
+               "save_interval", "no_episode_debug"}
     return {key: value for key, value in vars(args).items() if key not in ignored}
 
 

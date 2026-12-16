@@ -131,6 +131,8 @@ def parse_args(args, parser):
                         help="Send Scania trucks to a random raw-material factory after unloading")
     parser.add_argument('--scania_cmapss_episode_stop', action='store_true',
                         help="Use the C-MAPSS decision cap and simulation horizon for Scania episodes")
+    parser.add_argument('--no_episode_debug', action='store_true',
+                        help="Skip per-truck episode debug CSVs")
     parser.add_argument('--scania_episode_hours', type=int,
                         help="Override the Scania simulation-hour limit")
     parser.add_argument('--scania_broken_hours', type=int, default=48)

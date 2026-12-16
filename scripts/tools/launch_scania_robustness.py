@@ -114,7 +114,7 @@ def main():
         "--num_env_steps", str(EPISODES * MAX_STEPS), "--scania_warmup_rul", "200",
         "--use_recurrent_policy", "--recurrent_N", "6", "--share_policy", "--use_wandb",
         discount, "--gamma", gamma, "--gae_lambda", "0.95", "--schedule_baseline", baseline,
-        "--scania_random_empty_dispatch",
+        "--scania_random_empty_dispatch", "--no_episode_debug",
         "--scania_cmapss_episode_stop", "--scania_cmapss_observation", "--scania_episode_hours", "168",
         "--async_batch_transitions", "9600", "--num_mini_batch", "2", "--unload_reward_coefficient", "5.0",
         "--scania_rul_step_seconds", "600", "--scania_broken_hours", str(args.broken_hours),
